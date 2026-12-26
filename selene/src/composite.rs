@@ -33,7 +33,7 @@ use super::{
     HostHit, HostStore, INITIAL_STAGED_DISK_RATE, InboundTicket, JobId, PublishedCheckpoint,
     Retirement, Retiring, StoreEvent, StoreOutcome, StoreReason, StoreStats, Tier,
     copier::CLOSE_TIMEOUT,
-    disk_store::{DiskStore, Staged, TransportEvent},
+    disk_store::{DEFAULT_RESTORE_TIMEOUT, DiskStore, Staged, TransportEvent},
     geometry::invalid,
     index::Match,
     memory::MemoryStore,
@@ -45,6 +45,8 @@ struct Outbound {
     /// The disk parent, pinned in the disk index until the record is reserved under it.
     parent: Option<PrefixKey>,
     memory_parent: Option<PrefixKey>,
+    /// All ancestors offered when the publication arrived, for fork-lineage voting.
+    ancestors: Vec<PrefixKey>,
     bucket: [u8; 16],
     tail_pages: usize,
     /// Estimated GPU prefill time saved by restoring from zero resident tokens, in ns.
@@ -74,8 +76,13 @@ struct FetchNode {
 }
 
 struct Inbound {
+    /// Unique restore job identity, independent of the endpoint prefix key so
+    /// late replies cannot collide with a subsequent restore of the same key.
+    generation: u64,
     ticket: InboundTicket,
     chain: Match,
+    /// When the fetch started, bounding NVMe-to-RAM reads and uploads.
+    started: Instant,
     /// Tokens the restore saves over prefill.
     tokens: u64,
     nodes: Vec<FetchNode>,
@@ -90,6 +97,29 @@ struct Inbound {
     error: Option<Error>,
     /// The upload from memory slots has been handed to the memory store.
     uploading: bool,
+}
+
+impl Inbound {
+    /// Whether the restore still depends on NVMe reads or disk-backed nodes.
+    /// An entirely resident DRAM chain proceeds directly to its GPU upload and
+    /// is outside the NVMe restore deadline.
+    fn awaits_disk_work(&self) -> bool {
+        self.used_disk
+            || self
+                .nodes
+                .iter()
+                .any(|node| !matches!(node.state, NodeState::Resident))
+    }
+}
+
+/// Host-buffer and disk-pin ownership retained after a timed-out NVMe-to-RAM
+/// restore has already reported its scheduler-facing failure. No GPU upload is
+/// started for this fetch; late disk reads release their memory slots, and the
+/// final reply releases the remaining disk index pins.
+struct QuarantinedInbound {
+    nodes: Vec<FetchNode>,
+    disk_pinned: Vec<PrefixKey>,
+    reads: usize,
 }
 
 /// Disk writes started for parked records at once.
@@ -136,7 +166,11 @@ struct Parked {
 #[derive(Clone, Copy)]
 enum DiskJob {
     Write(PrefixKey),
-    Read { fetch: PrefixKey, node: PrefixKey },
+    Read {
+        fetch: PrefixKey,
+        generation: u64,
+        node: PrefixKey,
+    },
 }
 
 pub struct CompositeStore {
@@ -146,6 +180,12 @@ pub struct CompositeStore {
     stats: StoreStats,
     outbound: HashMap<PrefixKey, Outbound>,
     inbound: HashMap<PrefixKey, Inbound>,
+    /// Timed-out RAM restores whose scheduler-facing failure was delivered but
+    /// whose host reads still own memory slots and disk index pins, keyed by
+    /// restore generation so a subsequent restore of the same key is isolated.
+    quarantined: HashMap<u64, QuarantinedInbound>,
+    /// Next unique restore generation.
+    next_inbound: u64,
     jobs: HashMap<JobId, DiskJob>,
     /// Memory copies of records that left the disk index while a job still
     /// pinned them; removed once their pins are released.
@@ -153,6 +193,8 @@ pub struct CompositeStore {
     disk_outbound_rate: Rate,
     disk_inbound_rate: Rate,
     pub drain_on_shutdown: Duration,
+    /// Deadline for composite NVMe-to-RAM restores and delegated disk restores.
+    restore_timeout: Duration,
     /// Records whose memory copy landed, by key.
     parked: HashMap<PrefixKey, Parked>,
     /// Scratch reused across polls.
@@ -267,11 +309,14 @@ impl CompositeStore {
             },
             outbound: HashMap::new(),
             inbound: HashMap::new(),
+            quarantined: HashMap::new(),
+            next_inbound: 1,
             jobs: HashMap::new(),
             stale: HashSet::new(),
             disk_outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             disk_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             drain_on_shutdown: Duration::ZERO,
+            restore_timeout: DEFAULT_RESTORE_TIMEOUT,
             parked: HashMap::new(),
             memory_events: Vec::new(),
             transport_events: Vec::new(),
@@ -337,6 +382,14 @@ impl CompositeStore {
         self.outbound.contains_key(key)
     }
 
+    /// Bound composite NVMe-to-RAM restore I/O and delegated disk restores
+    /// with the same deadline as the disk tier. A chain whose records are all
+    /// resident in DRAM uploads directly and is not subject to this deadline.
+    pub fn set_restore_timeout(&mut self, timeout: Duration) {
+        self.restore_timeout = timeout;
+        self.disk.set_restore_timeout(timeout);
+    }
+
     /// Records whose restore has not completed.
     pub fn inbound_records(&self) -> usize {
         self.inbound.len()
@@ -349,6 +402,26 @@ impl CompositeStore {
 
     fn resident(&self, key: &PrefixKey, tail_pages: usize, row: bool) -> bool {
         resident_copy(&self.memory, &self.stale, key, tail_pages, row)
+    }
+
+    /// Whether no durable offered ancestor is available, but a resident DRAM-only
+    /// offered ancestor can still link the child record with only its delta pages.
+    fn links_under_dram_only(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        if self.dram_only.is_empty() {
+            return false;
+        }
+        let (durable, _) = self
+            .disk
+            .plan_record_slice_excluding(checkpoint, Some(&self.dram_only));
+        durable.is_none()
+            && checkpoint.offered().any(|key| {
+                self.dram_only.contains(&key)
+                    && self.disk.index().node(&key).is_some()
+                    && !self.disk.is_failed(&key)
+                    && checkpoint
+                        .tail_below(&key, self.disk.layout().page_tokens)
+                        .is_some()
+            })
     }
 
     fn staged(&mut self) -> Result<&mut Staged> {
@@ -541,6 +614,9 @@ impl CompositeStore {
             .filter(|key| self.dram_only.contains(key))
             .collect();
         if !evicted.is_empty() {
+            for key in &evicted {
+                self.drop_parked_children(*key);
+            }
             let removed = self
                 .disk
                 .remove_uncharged_batch(&evicted)
@@ -575,6 +651,9 @@ impl CompositeStore {
         for key in &removed_keys {
             self.dram_only.remove(key);
             self.dram_only_descendants.remove(key);
+        }
+        for key in &removed_keys {
+            self.drop_parked_children(*key);
         }
         self.remove_copies(&removed_keys);
         !removed_keys.is_empty()
@@ -704,6 +783,49 @@ impl CompositeStore {
         (fork, raw_bytes)
     }
 
+    /// Whether a publication's delta plan must exclude resident DRAM-only
+    /// ancestors. The store path and its retry predicate share this decision so
+    /// `can_retry_slabs` sizes the same record shape that `store` will plan.
+    fn excludes_dram_only_ancestors(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        !self.links_under_dram_only(checkpoint)
+    }
+
+    fn has_dram_only_ancestor(&self, key: PrefixKey) -> bool {
+        let mut cursor = self.disk.index().node(&key).and_then(|node| node.parent);
+        while let Some(parent) = cursor {
+            if self.dram_only.contains(&parent) {
+                return true;
+            }
+            cursor = self.disk.index().node(&parent).and_then(|node| node.parent);
+        }
+        false
+    }
+
+    /// Promote every resident DRAM-only ancestor of `key` before writing it, root first,
+    /// so a linked child never reaches disk ahead of its parent.
+    fn promote_dram_only_ancestors(&mut self, key: PrefixKey) -> bool {
+        let mut chain = Vec::new();
+        let mut cursor = self.disk.index().node(&key).and_then(|node| node.parent);
+        while let Some(parent) = cursor {
+            let Some(node) = self.disk.index().node(&parent) else {
+                break;
+            };
+            cursor = node.parent;
+            if self.dram_only.contains(&parent) {
+                chain.push(parent);
+            } else {
+                break;
+            }
+        }
+        for parent in chain.into_iter().rev() {
+            self.promote_dram_only(parent);
+            if self.dram_only.contains(&parent) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Promote a resident DRAM-only fork prefix into `parked` / `outbound` once
     /// page-deduplication across distinct child branches saves net NVMe write bytes.
     fn promote_dram_only(&mut self, key: PrefixKey) {
@@ -744,6 +866,7 @@ impl CompositeStore {
             Outbound {
                 parent: pinned_parent,
                 memory_parent,
+                ancestors: Vec::new(),
                 bucket,
                 tail_pages,
                 prefill_saved_ns,
@@ -963,13 +1086,29 @@ impl CompositeStore {
         let mut to_promote = Vec::new();
         let mut direct_child = descendant;
         let mut below = descendant.consumed_tokens;
+        let mut steps = Vec::new();
+        let limit_tokens = if parent.is_some_and(|key| self.dram_only.contains(&key)) {
+            0
+        } else {
+            parent_tokens
+        };
         for &ancestor in offered {
-            if ancestor.consumed_tokens <= parent_tokens {
+            if ancestor.consumed_tokens <= limit_tokens {
                 break;
             }
             if ancestor.consumed_tokens >= below {
                 continue;
             }
+            steps.push(ancestor);
+            below = ancestor.consumed_tokens;
+        }
+        if let Some(parent) = parent
+            && self.dram_only.contains(&parent)
+            && !steps.contains(&parent)
+        {
+            steps.push(parent);
+        }
+        for ancestor in steps {
             if self.dram_only.contains(&ancestor) {
                 let durable_parent_tokens = self.durable_disk_ancestor_tokens(ancestor);
                 let marginal_pages = (ancestor.consumed_tokens / page_tokens)
@@ -997,7 +1136,6 @@ impl CompositeStore {
                 }
             }
             direct_child = ancestor;
-            below = ancestor.consumed_tokens;
         }
         for ancestor in to_promote {
             self.promote_dram_only(ancestor);
@@ -1041,6 +1179,7 @@ impl CompositeStore {
         self.parked_outbound_epoch = self.parked_outbound_epoch.wrapping_add(1);
         let vote_allowed = !self.suppressed_fork_votes.remove(&key);
         let parent = outbound.parent;
+        let ancestors = outbound.ancestors.clone();
         let bytes = match result {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1117,7 +1256,7 @@ impl CompositeStore {
             self.dram_only.insert(key);
             let _ = self.memory.mark_durable(&key);
             if vote_allowed {
-                self.record_dram_only_descendant(key, parent, &kept);
+                self.record_dram_only_descendant(key, parent, &ancestors);
             }
             let skipped_write_bytes = packed_write_bytes.unwrap_or_else(|| {
                 self.disk
@@ -1178,7 +1317,7 @@ impl CompositeStore {
             node.prefill_saved_ns = outbound.prefill_saved_ns;
         }
         if vote_allowed {
-            self.record_dram_only_descendant(key, parent, &kept);
+            self.record_dram_only_descendant(key, parent, &ancestors);
         }
         if let Some(parent) = parent
             && self
@@ -1510,14 +1649,25 @@ impl CompositeStore {
     }
 
     fn try_spill(&mut self, key: PrefixKey) -> SpillAttempt {
+        self.try_spill_with(key, true)
+    }
+
+    fn try_spill_with(&mut self, key: PrefixKey, promote_dram_only: bool) -> SpillAttempt {
         self.thin_rows();
+        if promote_dram_only {
+            if !self.promote_dram_only_ancestors(key) {
+                return SpillAttempt::Skipped;
+            }
+        } else if self.has_dram_only_ancestor(key) {
+            return SpillAttempt::Skipped;
+        }
         if let Some(ancestor) = self.unwritten_ancestor(&key) {
             let idle = self
                 .parked
                 .get(&ancestor)
                 .is_some_and(|parked| !parked.writing);
             return if idle {
-                self.try_spill(ancestor)
+                self.try_spill_with(ancestor, promote_dram_only)
             } else {
                 SpillAttempt::Skipped
             };
@@ -1807,6 +1957,10 @@ impl CompositeStore {
 
     /// Write cold parked records until their slots can cover the demand.
     fn spill_parked(&mut self, need_slots: usize) {
+        self.spill_parked_with(need_slots, true);
+    }
+
+    fn spill_parked_with(&mut self, need_slots: usize, promote_dram_only: bool) {
         if need_slots == 0 || self.parked.is_empty() {
             return;
         }
@@ -1823,7 +1977,7 @@ impl CompositeStore {
                 if covered >= need_slots || writing >= MAX_SPILLS {
                     break;
                 }
-                match self.try_spill(key) {
+                match self.try_spill_with(key, promote_dram_only) {
                     SpillAttempt::Started(started) => {
                         started_any = true;
                         writing += 1;
@@ -1867,6 +2021,7 @@ impl CompositeStore {
     fn start_read(
         &mut self,
         fetch: PrefixKey,
+        generation: u64,
         key: PrefixKey,
         tail_pages: usize,
         bucket: [u8; 16],
@@ -1911,7 +2066,14 @@ impl CompositeStore {
             let _ = self.memory.complete_record(&key, false);
             return Err(error);
         }
-        self.jobs.insert(id, DiskJob::Read { fetch, node: key });
+        self.jobs.insert(
+            id,
+            DiskJob::Read {
+                fetch,
+                generation,
+                node: key,
+            },
+        );
         Ok(())
     }
 
@@ -1919,6 +2081,7 @@ impl CompositeStore {
     /// reads for those no job owns. A node whose read cannot start fails the fetch.
     fn advance(&mut self, inbound: &mut Inbound) {
         let fetch = inbound.ticket.key;
+        let generation = inbound.generation;
         for index in 0..inbound.nodes.len() {
             if !matches!(inbound.nodes[index].state, NodeState::Waiting) {
                 continue;
@@ -1968,7 +2131,7 @@ impl CompositeStore {
                 }
                 continue;
             }
-            match self.start_read(fetch, key, tail_pages, bucket, row) {
+            match self.start_read(fetch, generation, key, tail_pages, bucket, row) {
                 Ok(()) => {
                     inbound.disk_started.get_or_insert_with(Instant::now);
                     inbound.used_disk = true;
@@ -1988,8 +2151,8 @@ impl CompositeStore {
 
     /// Release every pin and incomplete copy the fetch holds. Copies that
     /// were read completely stay resident.
-    fn release(&mut self, inbound: &mut Inbound) {
-        for node in inbound.nodes.drain(..) {
+    fn release_nodes(&mut self, nodes: Vec<FetchNode>, disk_pinned: Vec<PrefixKey>) {
+        for node in nodes {
             match node.state {
                 NodeState::Resident => {
                     let _ = self.memory.unpin_record(&node.key);
@@ -2000,9 +2163,36 @@ impl CompositeStore {
                 NodeState::Waiting => {}
             }
         }
-        for key in inbound.disk_pinned.drain(..) {
+        for key in disk_pinned {
             let _ = self.disk.unpin_record(&key);
         }
+    }
+
+    fn release(&mut self, inbound: &mut Inbound) {
+        let nodes = std::mem::take(&mut inbound.nodes);
+        let disk_pinned = std::mem::take(&mut inbound.disk_pinned);
+        self.release_nodes(nodes, disk_pinned);
+    }
+
+    /// Release one late read's host slots and, once every quarantined read has
+    /// settled, the remaining quarantined nodes and disk index pins.
+    fn finish_quarantined_read(&mut self, generation: u64, node: PrefixKey) -> bool {
+        let Some(batch) = self.quarantined.get_mut(&generation) else {
+            return false;
+        };
+        let _ = self.memory.complete_record(&node, false);
+        for entry in &mut batch.nodes {
+            if entry.key == node {
+                entry.state = NodeState::Waiting;
+            }
+        }
+        batch.reads = batch.reads.saturating_sub(1);
+        if batch.reads == 0 {
+            let batch = self.quarantined.remove(&generation).unwrap();
+            self.release_nodes(batch.nodes, batch.disk_pinned);
+            self.stats.progress += 1;
+        }
+        true
     }
 
     fn fail_inbound(&mut self, mut inbound: Inbound, events: &mut Vec<StoreEvent>) {
@@ -2061,13 +2251,31 @@ impl CompositeStore {
 
     /// A read of one chain node's file into memory slots has finished.
     fn disk_read(&mut self, id: JobId, result: Result<u64>, events: &mut Vec<StoreEvent>) {
-        let Some(DiskJob::Read { fetch, node }) = self.jobs.get(&id).copied() else {
+        let Some(DiskJob::Read {
+            fetch,
+            generation,
+            node,
+        }) = self.jobs.get(&id).copied()
+        else {
             return;
         };
         self.jobs.remove(&id);
-        let Some(mut inbound) = self.inbound.remove(&fetch) else {
-            // The fetch is gone: the slots allocated for the read are released.
-            let _ = self.memory.complete_record(&node, false);
+        let active_generation = self.inbound.get(&fetch).map(|inbound| inbound.generation);
+        let Some(mut inbound) = (active_generation == Some(generation))
+            .then(|| self.inbound.remove(&fetch))
+            .flatten()
+        else {
+            // A timed-out or superseded generation may own quarantined host
+            // buffers and disk pins; its late reply still frees only that
+            // generation without touching a subsequent same-key restore.
+            let _ = self
+                .staged()
+                .ok()
+                .and_then(|staged| staged.take_packed_read(id));
+            if !self.finish_quarantined_read(generation, node) && !self.inbound.contains_key(&fetch)
+            {
+                let _ = self.memory.complete_record(&node, false);
+            }
             return;
         };
         inbound.reads = inbound.reads.saturating_sub(1);
@@ -2174,6 +2382,10 @@ impl CompositeStore {
             events.push(StoreEvent::Fetched { key, result });
             return;
         };
+        let result = match inbound.error.take() {
+            Some(error) => Err(error),
+            None => result,
+        };
         self.release(&mut inbound);
         match &result {
             Ok(bytes) => {
@@ -2198,6 +2410,145 @@ impl CompositeStore {
             }
         }
         events.push(StoreEvent::Fetched { key, result });
+    }
+
+    fn can_retry_slabs_decided(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        exclude_dram_only: bool,
+    ) -> bool {
+        if Self::validate_tail(checkpoint).is_err() {
+            return true;
+        }
+        let key = checkpoint.key;
+        if let Some(outbound) = self.outbound.get(&key) {
+            let covered = self.covered_endpoint(checkpoint);
+            // Preserve the immediate `Present` path (and writing role-promotion
+            // `Retry(Inflight)` transition) when a usable resident copy exists.
+            if self.parked.contains_key(&key) && self.resident(&key, outbound.tail_pages, !covered)
+            {
+                return true;
+            }
+            let Some(parked) = self.parked.get(&key) else {
+                // Non-parked outbound write in flight: `store` returns `Retry(Inflight)`.
+                return true;
+            };
+            if parked.writing {
+                // Parked write already in flight: `store` returns `Retry(Inflight)`.
+                return true;
+            }
+            if covered {
+                // Idle parked record without a usable resident copy; `store` skips
+                // `spill(key)` when `covered` and would return `Retry(Slabs)` again.
+                return false;
+            }
+            // Idle parked endpoint reoffered as a row-requiring recapture (`!covered`):
+            // `unwritten_ancestor` returns the root-most unwritten ancestor, so checking
+            // `can_start_spill_key(target)` mirrors `try_spill`'s recursive target.
+            let target = self.unwritten_ancestor(&key).unwrap_or(key);
+            return self.can_start_spill_key(target);
+        }
+        if self.dram_only.contains(&key)
+            || self.disk.index().contains(&key)
+            || self.disk.has_pending_reclaim(key)
+            || self.memory.index().contains(&key)
+            || self.covered_endpoint(checkpoint)
+        {
+            return true;
+        }
+        let (_, tail_pages) = self.disk.plan_record_meta_excluding(
+            checkpoint,
+            exclude_dram_only.then_some(&self.dram_only),
+        );
+        let needed = self.memory.layout().record_slots(tail_pages, true);
+        if needed == 0 || !self.memory.fits(needed) {
+            return true;
+        }
+        let short = self.memory.shortfall(needed);
+        if short == 0 {
+            return true;
+        }
+        if !self.thinning.is_empty() {
+            let mut thinnable_slots = 0usize;
+            for key in &self.thinning {
+                thinnable_slots += self.thinnable_non_durable_row_slots(key);
+                if thinnable_slots >= short {
+                    return true;
+                }
+            }
+        }
+        if !self.has_spillable_slots(short) {
+            return true;
+        }
+        let (writing, covered_slots) = self.writing_spills();
+        writing < MAX_SPILLS && covered_slots < short && self.has_startable_spill()
+    }
+
+    /// Fail composite NVMe-to-RAM restores past their deadline. Cancel staged
+    /// host reads and deliver the scheduler-facing timeout once no GPU upload
+    /// is in flight; late reads keep quarantined host-buffer and disk-pin
+    /// ownership without starting any upload, mirroring DiskStore's
+    /// fence/quarantine contract.
+    fn expire_timed_out_inbounds(&mut self, events: &mut Vec<StoreEvent>) {
+        if self.restore_timeout.is_zero() {
+            return;
+        }
+        let timed_out: Vec<PrefixKey> = self
+            .inbound
+            .iter()
+            .filter(|(_, inbound)| {
+                inbound.started.elapsed() >= self.restore_timeout
+                    && inbound.awaits_disk_work()
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for fetch in timed_out {
+            let Some((generation, uploading, reads)) = self.inbound.get_mut(&fetch).map(|inbound| {
+                inbound.error = Some(DiskStore::restore_timeout_error());
+                (inbound.generation, inbound.uploading, inbound.reads)
+            }) else {
+                continue;
+            };
+            let jobs: Vec<JobId> = self
+                .jobs
+                .iter()
+                .filter_map(|(&id, job)| match job {
+                    DiskJob::Read {
+                        fetch: owner,
+                        generation: owner_generation,
+                        ..
+                    } if *owner == fetch && *owner_generation == generation => Some(id),
+                    _ => None,
+                })
+                .collect();
+            for id in jobs {
+                let _ = self.disk.transport_mut().cancel_fetch(id);
+            }
+            // An upload already handed to the memory store keeps GPU ticket
+            // resources until `memory_fetched` fences its completion. With no
+            // upload in flight, future uploads are excluded immediately, so a
+            // hung host read must not hold the scheduler-facing failure.
+            if uploading || reads == 0 {
+                continue;
+            }
+            let mut inbound = self.inbound.remove(&fetch).unwrap();
+            let nodes = std::mem::take(&mut inbound.nodes);
+            let disk_pinned = std::mem::take(&mut inbound.disk_pinned);
+            self.quarantined.insert(
+                generation,
+                QuarantinedInbound {
+                    nodes,
+                    disk_pinned,
+                    reads,
+                },
+            );
+            self.stats.fetch_failed += 1;
+            self.stats.progress += 1;
+            events.push(StoreEvent::Fetched {
+                key: fetch,
+                result: Err(DiskStore::restore_timeout_error()),
+            });
+        }
     }
 }
 
@@ -2292,6 +2643,12 @@ impl HostStore for CompositeStore {
             };
             return Ok(StoreOutcome::Retry(reason));
         }
+        if checkpoint.offered().any(|ancestor| {
+            self.outbound.contains_key(&ancestor) && !self.disk.index().contains(&ancestor)
+        }) {
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Retry(StoreReason::Inflight));
+        }
         if self.dram_only.contains(&key) {
             if let Some(node) = self.disk.index().node(&key)
                 && self.resident(&key, node.tail_pages, !covered)
@@ -2317,11 +2674,15 @@ impl HostStore for CompositeStore {
                 return Ok(StoreOutcome::Retry(StoreReason::Inflight));
             }
         }
-        if let Some(outcome) = self.disk.store_status_with_row_excluding(
-            checkpoint,
-            !covered,
-            Some(&self.dram_only),
-        )? {
+        let excluded = if self.links_under_dram_only(checkpoint) {
+            None
+        } else {
+            Some(&self.dram_only)
+        };
+        if let Some(outcome) =
+            self.disk
+                .store_status_with_row_excluding(checkpoint, !covered, excluded)?
+        {
             self.stats.store_skipped += 1;
             if outcome == StoreOutcome::Present {
                 self.backfill_prefill_saved_ns(&key, checkpoint.prefill_saved_ns);
@@ -2349,7 +2710,7 @@ impl HostStore for CompositeStore {
         }
         let (parent, tail) = self
             .disk
-            .plan_record_slice_excluding(checkpoint, Some(&self.dram_only));
+            .plan_record_slice_excluding(checkpoint, excluded);
         let needed = if covered {
             0
         } else {
@@ -2436,6 +2797,7 @@ impl HostStore for CompositeStore {
             Outbound {
                 parent,
                 memory_parent: None,
+                ancestors: checkpoint.ancestors.clone(),
                 bucket: checkpoint.bucket,
                 tail_pages: tail.len(),
                 prefill_saved_ns: checkpoint.prefill_saved_ns,
@@ -2447,70 +2809,10 @@ impl HostStore for CompositeStore {
     }
 
     fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
-        if Self::validate_tail(checkpoint).is_err() {
-            return true;
-        }
-        let key = checkpoint.key;
-        if let Some(outbound) = self.outbound.get(&key) {
-            let covered = self.covered_endpoint(checkpoint);
-            // Preserve the immediate `Present` path (and writing role-promotion
-            // `Retry(Inflight)` transition) when a usable resident copy exists.
-            if self.parked.contains_key(&key) && self.resident(&key, outbound.tail_pages, !covered)
-            {
-                return true;
-            }
-            let Some(parked) = self.parked.get(&key) else {
-                // Non-parked outbound write in flight: `store` returns `Retry(Inflight)`.
-                return true;
-            };
-            if parked.writing {
-                // Parked write already in flight: `store` returns `Retry(Inflight)`.
-                return true;
-            }
-            if covered {
-                // Idle parked record without a usable resident copy; `store` skips
-                // `spill(key)` when `covered` and would return `Retry(Slabs)` again.
-                return false;
-            }
-            // Idle parked endpoint reoffered as a row-requiring recapture (`!covered`):
-            // `unwritten_ancestor` returns the root-most unwritten ancestor, so checking
-            // `can_start_spill_key(target)` mirrors `try_spill`'s recursive target.
-            let target = self.unwritten_ancestor(&key).unwrap_or(key);
-            return self.can_start_spill_key(target);
-        }
-        if self.dram_only.contains(&key)
-            || self.disk.index().contains(&key)
-            || self.disk.has_pending_reclaim(key)
-            || self.memory.index().contains(&key)
-            || self.covered_endpoint(checkpoint)
-        {
-            return true;
-        }
-        let (_, tail_pages) = self
-            .disk
-            .plan_record_meta_excluding(checkpoint, Some(&self.dram_only));
-        let needed = self.memory.layout().record_slots(tail_pages, true);
-        if needed == 0 || !self.memory.fits(needed) {
-            return true;
-        }
-        let short = self.memory.shortfall(needed);
-        if short == 0 {
-            return true;
-        }
-        if !self.thinning.is_empty() {
-            let mut thinnable_slots = 0usize;
-            for key in &self.thinning {
-                thinnable_slots += self.thinnable_non_durable_row_slots(key);
-                if thinnable_slots >= short {
-                    return true;
-                }
-            }
-        }
-        if !self.has_spillable_slots(short) {
-            return true;
-        }
-        let (writing, covered_slots) = self.writing_spills();
-        writing < MAX_SPILLS && covered_slots < short && self.has_startable_spill()
+        self.can_retry_slabs_decided(
+            checkpoint,
+            self.excludes_dram_only_ancestors(checkpoint),
+        )
     }
 
     fn can_fetch(&self, hit: &HostHit) -> bool {
@@ -2577,10 +2879,14 @@ impl HostStore for CompositeStore {
                 chain.pages
             )));
         }
+        let generation = self.next_inbound;
+        self.next_inbound = self.next_inbound.wrapping_add(1).max(1);
         let mut inbound = Inbound {
+            generation,
             tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
             ticket,
             chain,
+            started: Instant::now(),
             nodes,
             disk_pinned: Vec::new(),
             reads: 0,
@@ -2670,6 +2976,9 @@ impl HostStore for CompositeStore {
                 self.disk.expire(key)?;
             }
         }
+        // Expire composite NVMe-to-RAM restores before polling the transport so
+        // timeout MISS delivery and cancellation events are observed in one pass.
+        self.expire_timed_out_inbounds(events);
         let mut memory_events = std::mem::take(&mut self.memory_events);
         self.memory.poll(&mut memory_events)?;
         for event in memory_events.drain(..) {
@@ -2709,6 +3018,21 @@ impl HostStore for CompositeStore {
             }
         }
         self.transport_events = transport_events;
+        // Delegated disk restores live in the disk tier's inbound/fencing maps;
+        // expire them on the same poll cadence as a standalone DiskStore so the
+        // composite path cannot bypass the per-I/O deadline.
+        let before_expire = self.disk.stats();
+        self.disk.expire_timed_out_inbounds(events);
+        let after_expire = self.disk.stats();
+        self.stats.fetched += after_expire.fetched - before_expire.fetched;
+        self.stats.fetch_failed += after_expire.fetch_failed - before_expire.fetch_failed;
+        self.stats.reused_tokens +=
+            after_expire.reused_tokens - before_expire.reused_tokens;
+        self.stats.bytes_in += after_expire.bytes_in - before_expire.bytes_in;
+        self.stats.progress = self
+            .stats
+            .progress
+            .saturating_add(after_expire.progress.saturating_sub(before_expire.progress));
         // Fetches attached to another fetch's reads advance as those copies complete.
         let waiting: Vec<PrefixKey> = self
             .inbound
@@ -2724,6 +3048,17 @@ impl HostStore for CompositeStore {
             .map(|(key, _)| *key)
             .collect();
         for key in waiting {
+            self.settle(key, events);
+        }
+        let errored: Vec<PrefixKey> = self
+            .inbound
+            .iter()
+            .filter(|(_, inbound)| {
+                inbound.error.is_some() && inbound.reads == 0 && !inbound.uploading
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in errored {
             self.settle(key, events);
         }
         self.drop_evicted_copies();
@@ -2750,7 +3085,7 @@ impl HostStore for CompositeStore {
                 .reserve(2 * self.memory.pool().intake_slots() + self.memory.compressing_slots());
             // A spill moves records to disk with their rows; rows are reclaimed
             // only where an allocation needs room.
-            self.spill_parked(need);
+            self.spill_parked_with(need, false);
             self.disk.maintain();
         }
         polled
@@ -2859,13 +3194,19 @@ impl HostStore for CompositeStore {
         let mut events = Vec::new();
         loop {
             let stats = self.stats();
-            if stats.outbound_in_flight == 0 && stats.inbound_in_flight == 0 {
+            if stats.outbound_in_flight == 0
+                && stats.inbound_in_flight == 0
+                && self.quarantined.is_empty()
+            {
                 break;
             }
             let _ = self.poll(&mut events);
             events.clear();
             let stats = self.stats();
-            if stats.outbound_in_flight == 0 && stats.inbound_in_flight == 0 {
+            if stats.outbound_in_flight == 0
+                && stats.inbound_in_flight == 0
+                && self.quarantined.is_empty()
+            {
                 break;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -2894,6 +3235,7 @@ impl HostStore for CompositeStore {
         self.compacted_order.clear();
         self.suppressed_fork_votes.clear();
         self.inbound.clear();
+        self.quarantined.clear();
         self.jobs.clear();
         self.stale.clear();
         disk.and(memory)
@@ -2908,6 +3250,24 @@ impl crate::store::TierStore for CompositeStore {
             return;
         }
         let started = Instant::now();
+        // Promote the DRAM-only ancestor chain required by every outbound
+        // record before snapshotting drain work, root first, so linked children
+        // and their newly promoted parents are drained together.
+        let mut promote = Vec::new();
+        let mut seen = HashSet::new();
+        for &key in self.outbound.keys() {
+            let mut cursor = self.disk.index().node(&key).and_then(|n| n.parent);
+            while let Some(parent) = cursor {
+                if self.dram_only.contains(&parent) && seen.insert(parent) {
+                    promote.push(parent);
+                }
+                cursor = self.disk.index().node(&parent).and_then(|n| n.parent);
+            }
+        }
+        promote.sort_by_key(|key| key.consumed_tokens);
+        for key in promote {
+            self.promote_dram_only(key);
+        }
         let mut remaining: HashSet<_> = self.outbound.keys().copied().collect();
         let records = remaining.len();
         let layout = self.disk.layout();
@@ -3031,7 +3391,16 @@ impl crate::store::TierStore for CompositeStore {
                 }
                 continue;
             }
-            if self.spill_for_drain(key, cutoff).is_none() && self.disk.pending_bytes() > 0 {
+            let started_key = self.spill_for_drain(key, cutoff);
+            if started_key.is_some_and(|started| started != key) {
+                // Spilling promoted and started a DRAM-only ancestor's write;
+                // keep this record pending until its own write can start.
+                if key == candidate {
+                    mru.push((accessed, candidate));
+                }
+                continue;
+            }
+            if started_key.is_none() && self.disk.pending_bytes() > 0 {
                 if key == candidate {
                     mru.push((accessed, candidate));
                 }
@@ -3318,6 +3687,7 @@ mod tests {
             Outbound {
                 parent,
                 memory_parent: None,
+                ancestors: checkpoint.ancestors.clone(),
                 bucket: checkpoint.bucket,
                 tail_pages: tail,
                 prefill_saved_ns: checkpoint.prefill_saved_ns,
@@ -4580,6 +4950,7 @@ mod tests {
             Outbound {
                 parent: Some(root.key),
                 memory_parent: None,
+                ancestors: Vec::new(),
                 bucket: child.bucket,
                 tail_pages: 10,
                 prefill_saved_ns: 0,
@@ -4654,6 +5025,7 @@ mod tests {
             Outbound {
                 parent: Some(root.key),
                 memory_parent: None,
+                ancestors: Vec::new(),
                 bucket: child.bucket,
                 tail_pages: 10,
                 prefill_saved_ns: 0,
@@ -8266,7 +8638,7 @@ mod tests {
 
         // Reading `cold` (16 slots) cannot fit without spilling `parked` (short=1).
         let err = store
-            .start_read(cold.key, cold.key, 13, cold.bucket, true)
+            .start_read(cold.key, 1, cold.key, 13, cold.bucket, true)
             .unwrap_err();
         assert!(
             err.to_string()
@@ -8517,7 +8889,7 @@ mod tests {
     }
 
     #[test]
-    fn unprofitable_turn1_stays_dram_only_and_profitable_turn2_writes_root_without_parent_spill() {
+    fn unprofitable_turn1_stays_dram_only_and_profitable_turn2_links_delta() {
         let Some(directory) = test_directory("composite", "spill-profitability-turn1-turn2") else {
             return;
         };
@@ -8553,7 +8925,7 @@ mod tests {
         assert!(store.dram_only.contains(&turn1.key));
 
         // Turn 2 (256 tokens, 4 pages) offers Turn 1 as ancestor with high prefill_saved_ns:
-        // must plan as an NVMe root carrying all 4 pages + Turn 2's row, with Turn 1 untouched.
+        // must link its 3-page delta under Turn 1 instead of duplicating the whole chain as a root.
         let mut turn2 = checkpoint(
             &mut ids,
             &full,
@@ -8567,21 +8939,105 @@ mod tests {
         assert_eq!(store.store(&turn2).unwrap(), StoreOutcome::Queued);
         poll_until(&mut store, &mut events, |s| s.disk.index().contains(&turn2.key));
         assert!(store.parked.contains_key(&turn2.key));
-        assert_eq!(store.disk.index().node(&turn2.key).unwrap().parent, None);
-        assert_eq!(store.disk.index().node(&turn2.key).unwrap().tail_pages, 4);
+        assert_eq!(
+            store.disk.index().node(&turn2.key).unwrap().parent,
+            Some(turn1.key)
+        );
+        assert_eq!(store.disk.index().node(&turn2.key).unwrap().tail_pages, 3);
 
-        // Spill Turn 2 to NVMe: only Turn 2 is written as a single root file.
+        // Spill Turn 2 to NVMe: the DRAM-only parent is promoted and written first,
+        // then the linked delta commits under it.
         store.spill(turn2.key);
         poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
         assert!(store.disk.index().node(&turn2.key).unwrap().ready);
-        assert!(!store.disk.index().node(&turn1.key).unwrap().ready);
-        assert_eq!(store.stats().disk_records, 1);
+        assert!(store.disk.index().node(&turn1.key).unwrap().ready);
+        assert_eq!(store.stats().disk_records, 2);
 
-        // Shutdown drain skips the remaining DRAM-only Turn 1 record.
         store.drain_on_shutdown = Duration::from_secs(5);
         store.close().unwrap();
-        assert_eq!(store.stats().disk_records, 1);
+        assert_eq!(store.stats().disk_records, 2);
         drop(store);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_promotes_dram_only_parent_and_restores_linked_child() {
+        let Some(directory) = test_directory("composite", "drain-dram-only-parent-child") else {
+            return;
+        };
+        let mut store = composite(&directory, 32, 8, 1 << 30);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+
+        let full = history(512);
+        let mut ids = Ids::new();
+        let mut turn1 = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
+        turn1.prefill_saved_ns = 20_000;
+        assert_eq!(store.store(&turn1).unwrap(), StoreOutcome::Queued);
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| {
+            s.disk.index().contains(&turn1.key)
+        });
+        assert!(store.dram_only.contains(&turn1.key));
+
+        let mut turn2 = checkpoint(
+            &mut ids,
+            &full,
+            256,
+            Some(64),
+            pages(0..4),
+            3,
+            StateSlotId(2),
+        );
+        turn2.prefill_saved_ns = 50_000_000;
+        assert_eq!(store.store(&turn2).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| {
+            s.disk.index().contains(&turn2.key)
+        });
+        assert!(store.parked.contains_key(&turn2.key));
+        assert_eq!(
+            store.disk.index().node(&turn2.key).unwrap().parent,
+            Some(turn1.key)
+        );
+        assert_eq!(store.disk.index().node(&turn2.key).unwrap().tail_pages, 3);
+        assert!(
+            store.dram_only.contains(&turn1.key),
+            "setup must leave the parent DRAM-only without a manual spill"
+        );
+
+        // A direct close() must promote and write the DRAM-only parent and
+        // then schedule the linked child's own write within the same drain.
+        store.drain_on_shutdown = Duration::from_secs(10);
+        store.close().unwrap();
+        assert_eq!(store.stats().disk_records, 2);
+        drop(store);
+
+        let mut recovered = composite(&directory, 64, 8, 1 << 30);
+        assert!(
+            recovered
+                .disk
+                .index()
+                .node(&turn1.key)
+                .is_some_and(|n| n.ready)
+        );
+        assert!(
+            recovered
+                .disk
+                .index()
+                .node(&turn2.key)
+                .is_some_and(|n| n.ready)
+        );
+        let child = recovered.disk.index().node(&turn2.key).unwrap();
+        assert_eq!(child.parent, Some(turn1.key));
+        assert_eq!(child.tail_pages, 3);
+        let hit = recovered
+            .lookup(&full, 0, u64::MAX)
+            .expect("linked child must be restorable after reopen");
+        assert_eq!(hit.key, turn2.key);
+        assert_eq!(hit.pages, 4);
+        assert_eq!(hit.chain.nodes, [turn1.key, turn2.key]);
+        recovered.close().unwrap();
+        drop(recovered);
         fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -8775,6 +9231,7 @@ mod tests {
             Outbound {
                 parent: None,
                 memory_parent: None,
+                ancestors: Vec::new(),
                 bucket: failed_cp.bucket,
                 tail_pages: 2,
                 prefill_saved_ns: 50_000_000,

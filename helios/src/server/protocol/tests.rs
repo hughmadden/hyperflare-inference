@@ -5,7 +5,7 @@
  */
 
 use super::*;
-use super::encode::{duration_ms, finite_ratio};
+use super::encode::{duration_ms, finite_ratio, recover_custom_input};
 use crate::{
     output::{Event, Termination},
     server::{inference::{Input, Part, RawPrompt, ToolChoice, template_messages}, runtime::RequestTimings},
@@ -143,7 +143,7 @@ fn events() -> Vec<Event> {
 fn protocols_decode_to_equivalent_conversations() {
     let chat = request(
         Protocol::Chat,
-        json!({"messages":[{"role":"system","content":"Instructions"},{"role":"user","content":"Hello"}],"max_tokens":123,"temperature":0.7}),
+        json!({"messages":[{"role":"system","content":"Instructions"},{"role":"user","content":"Hello"}],"max_tokens":123,"temperature":0.7,"enable_thinking":false}),
     );
     let messages = request(
         Protocol::Messages,
@@ -151,7 +151,7 @@ fn protocols_decode_to_equivalent_conversations() {
     );
     let responses = request(
         Protocol::Responses,
-        json!({"instructions":"Instructions","input":"Hello","max_output_tokens":123,"temperature":0.7,"store":false}),
+        json!({"instructions":"Instructions","input":"Hello","max_output_tokens":123,"temperature":0.7,"store":false,"enable_thinking":false}),
     );
     assert_eq!(chat, messages);
     assert_eq!(chat, responses);
@@ -164,6 +164,7 @@ fn required_tool_choice_is_shared_and_requires_declared_tools() {
         (
             Protocol::Chat,
             json!({"messages":[{"role":"user","content":"Hello"}],
+            "enable_thinking":false,
             "tool_choice":"required","tools":[{"type":"function","function":{"name":"lookup"}}]}),
         ),
         (
@@ -174,6 +175,7 @@ fn required_tool_choice_is_shared_and_requires_declared_tools() {
         (
             Protocol::Responses,
             json!({"input":"Hello",
+            "enable_thinking":false,
             "tool_choice":"required","tools":[{"type":"function","name":"lookup"}]}),
         ),
     ] {
@@ -203,12 +205,14 @@ fn named_tool_choices_decode_validate_and_preserve_messages() {
     let mut requests = vec![];
     for (protocol, mut body, choice) in [
         (Protocol::Chat, json!({"messages":[{"role":"user","content":"Hello"}],
+            "enable_thinking":false,
             "tools":[{"type":"function","function":{"name":"lookup"}}]}),
             json!({"type":"function","function":{"name":"lookup"}})),
         (Protocol::Messages, json!({"messages":[{"role":"user","content":"Hello"}],
             "max_tokens":128,"tools":[{"name":"lookup"}]}),
             json!({"type":"tool","name":"lookup"})),
         (Protocol::Responses, json!({"input":"Hello",
+            "enable_thinking":false,
             "tools":[{"type":"function","name":"lookup"}]}),
             json!({"type":"function","name":"lookup"})),
     ] {
@@ -566,6 +570,7 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                         tools: vec![json!({"type":"function","function":{
                             "name":"lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}}}
                         }})],
+                        strip_tool_markup: false,
                     },
                 });
                 let mut enc = encoder(protocol);
@@ -713,6 +718,7 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
                         "enabled":{"type":"boolean"},"count":{"type":"integer"}
                     }}
                 }})],
+                strip_tool_markup: false,
             },
         });
         let mut enc = encoder(protocol);
@@ -1023,7 +1029,10 @@ fn messages_empty_system_controls_do_not_break_assistant_continuation() {
         ]}),
     );
     assert_eq!(req.options.effort, None);
-    assert_eq!(req.options.template.get("enable_thinking"), None);
+    assert_eq!(
+        req.options.template.get("enable_thinking"),
+        Some(&json!(false))
+    );
     assert_eq!(req.options.template["continue_final_message"], true);
     let Input::Conversation(messages) = req.input else {
         panic!()
@@ -1194,7 +1203,7 @@ fn messages_preserve_context_and_custom_function_schemas() {
     );
     let mut edits = body;
     edits["context_management"]["edits"][0]["keep"] = json!({"type":"thinking_turns","value":1});
-    assert!(decode(Protocol::Messages, edits, false).is_err());
+    assert!(decode(Protocol::Messages, edits, false).is_ok());
 }
 
 #[test]
@@ -1349,6 +1358,7 @@ fn chat_usage_excludes_tool_calls_before_a_thinking_frame() {
             start: tagged::OutputStart::RecipientFrame,
             structured: false,
             tools: vec![json!({"function":{"name":"lookup"}})],
+            strip_tool_markup: false,
         },
     };
     let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
@@ -2915,6 +2925,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                             "name":"lookup","strict":true,"parameters":schema
                         }}),
                     ],
+                    strip_tool_markup: false,
                 },
             })
         };
@@ -3141,6 +3152,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                     structured: false,
                     start: tagged::OutputStart::Content,
                     tools: vec![declared_tool.clone()],
+                    strip_tool_markup: false,
                 },
             })
         };
@@ -4525,8 +4537,244 @@ fn responses_tool_outputs_decode_is_error_and_match_chat_and_messages() {
     }
 }
 
+pub(super) fn reconstruct_stream(protocol: Protocol, frames: &[Frame]) -> Value {
+    match protocol {
+        Protocol::Chat => {
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            let mut calls: Vec<Value> = vec![];
+            let mut finish_reason = Value::Null;
+            for frame in frames {
+                if frame.done {
+                    continue;
+                }
+                let Some(choice) = frame.data["choices"].get(0) else {
+                    continue;
+                };
+                if let Some(delta) = choice.get("delta") {
+                    if let Some(text) = delta["content"].as_str() {
+                        content.push_str(text);
+                    }
+                    if let Some(text) = delta["reasoning_content"].as_str() {
+                        reasoning.push_str(text);
+                    }
+                    if let Some(parts) = delta["tool_calls"].as_array() {
+                        for part in parts {
+                            let index = part["index"].as_u64().expect("tool call index") as usize;
+                            while calls.len() <= index {
+                                calls.push(json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
+                            }
+                            if let Some(id) = part["id"].as_str() {
+                                calls[index]["id"] = json!(id);
+                            }
+                            if let Some(kind) = part["type"].as_str() {
+                                calls[index]["type"] = json!(kind);
+                            }
+                            if let Some(status) = part["status"].as_str() {
+                                calls[index]["status"] = json!(status);
+                            }
+                            if let Some(function) = part.get("function") {
+                                if let Some(name) = function["name"].as_str() {
+                                    calls[index]["function"]["name"] = json!(name);
+                                }
+                                if let Some(arguments) = function["arguments"].as_str() {
+                                    let joined = calls[index]["function"]["arguments"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_owned()
+                                        + arguments;
+                                    calls[index]["function"]["arguments"] = json!(joined);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    finish_reason = json!(reason);
+                }
+            }
+            let mut message = json!({
+                "role":"assistant",
+                "content":if content.is_empty(){Value::Null}else{Value::String(content)},
+            });
+            if !reasoning.is_empty() {
+                message["reasoning_content"] = json!(reasoning);
+            }
+            if !calls.is_empty() {
+                message["tool_calls"] = json!(calls);
+            }
+            json!({"message":message,"finish_reason":finish_reason})
+        }
+        Protocol::Messages => {
+            let mut blocks: Vec<Value> = vec![];
+            let mut stop_reason = Value::Null;
+            let mut stop_sequence = Value::Null;
+            for frame in frames {
+                match frame.data["type"].as_str() {
+                    Some("content_block_start") => {
+                        let index = frame.data["index"].as_u64().expect("block index") as usize;
+                        while blocks.len() <= index {
+                            blocks.push(Value::Null);
+                        }
+                        blocks[index] = frame.data["content_block"].clone();
+                    }
+                    Some("content_block_delta") => {
+                        let index = frame.data["index"].as_u64().expect("block index") as usize;
+                        let delta = &frame.data["delta"];
+                        match delta["type"].as_str() {
+                            Some("text_delta") => {
+                                let joined = blocks[index]["text"].as_str().unwrap_or("").to_owned()
+                                    + delta["text"].as_str().unwrap_or("");
+                                blocks[index]["text"] = json!(joined);
+                            }
+                            Some("thinking_delta") => {
+                                let joined = blocks[index]["thinking"].as_str().unwrap_or("").to_owned()
+                                    + delta["thinking"].as_str().unwrap_or("");
+                                blocks[index]["thinking"] = json!(joined);
+                            }
+                            Some("signature_delta") => {
+                                blocks[index]["signature"] = delta["signature"].clone();
+                            }
+                            Some("input_json_delta") => {
+                                let joined = blocks[index]["partial_json"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_owned()
+                                    + delta["partial_json"].as_str().unwrap_or("");
+                                blocks[index]["partial_json"] = json!(joined);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("content_block_stop") => {
+                        let index = frame.data["index"].as_u64().expect("block index") as usize;
+                        let incomplete = frame.data["incomplete"] == json!(true);
+                        if blocks[index]["type"] == "tool_use" {
+                            let partial = blocks[index]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("partial_json")
+                                .and_then(|value| value.as_str().map(str::to_owned))
+                                .unwrap_or_default();
+                            if incomplete {
+                                // Keep the generated JSON text so an incomplete
+                                // block cannot match a buffered response that
+                                // discarded it behind an `{}` fallback.
+                                blocks[index]["partial_json"] = json!(partial);
+                                blocks[index]["input"] =
+                                    serde_json::from_str::<Value>(&partial)
+                                        .ok()
+                                        .filter(Value::is_object)
+                                        .unwrap_or_else(|| json!({}));
+                            } else {
+                                let input: Value = serde_json::from_str(&partial)
+                                    .unwrap_or_else(|error| {
+                                        panic!(
+                                            "streamed complete tool_use input is invalid JSON: \
+                                             {error}: {partial:?}"
+                                        )
+                                    });
+                                assert!(
+                                    input.is_object(),
+                                    "streamed complete tool_use input must be a JSON object: {partial:?}"
+                                );
+                                blocks[index]["input"] = input;
+                            }
+                        }
+                        if incomplete {
+                            blocks[index]["incomplete"] = json!(true);
+                        }
+                    }
+                    Some("message_delta") => {
+                        stop_reason = frame.data["delta"]["stop_reason"].clone();
+                        stop_sequence = frame.data["delta"]["stop_sequence"].clone();
+                    }
+                    _ => {}
+                }
+            }
+            json!({
+                "content":blocks,
+                "stop_reason":stop_reason,
+                "stop_sequence":stop_sequence,
+            })
+        }
+        Protocol::Responses => {
+            let items: Vec<Value> = frames
+                .iter()
+                .filter(|frame| {
+                    frame.event.as_deref() == Some("response.output_item.done")
+                })
+                .map(|frame| frame.data["item"].clone())
+                .collect();
+            json!({"output":items})
+        }
+        Protocol::Completions => panic!("Completions has no tool-call reconstruction"),
+    }
+}
+
+pub(super) fn assert_stream_matches_buffered(
+    protocol: Protocol,
+    frames: &[Frame],
+    response: &Value,
+    label: &str,
+) {
+    let streamed = reconstruct_stream(protocol, frames);
+    match protocol {
+        Protocol::Chat => {
+            assert_eq!(
+                streamed["message"], response["choices"][0]["message"],
+                "{label}: reconstructed Chat message differs from buffered response"
+            );
+            assert_eq!(
+                streamed["finish_reason"], response["choices"][0]["finish_reason"],
+                "{label}: reconstructed Chat finish_reason differs from buffered response"
+            );
+        }
+        Protocol::Messages => {
+            assert_eq!(
+                streamed["content"], response["content"],
+                "{label}: reconstructed Messages content differs from buffered response"
+            );
+            assert_eq!(
+                streamed["stop_reason"], response["stop_reason"],
+                "{label}: reconstructed Messages stop_reason differs from buffered response"
+            );
+            assert_eq!(
+                streamed["stop_sequence"], response["stop_sequence"],
+                "{label}: reconstructed Messages stop_sequence differs from buffered response"
+            );
+        }
+        Protocol::Responses => {
+            assert_eq!(
+                streamed["output"], response["output"],
+                "{label}: reconstructed Responses output differs from buffered response"
+            );
+            let terminal = frames
+                .iter()
+                .rev()
+                .find(|frame| {
+                    matches!(
+                        frame.event.as_deref(),
+                        Some(
+                            "response.completed"
+                                | "response.incomplete"
+                                | "response.failed"
+                                | "response.cancelled"
+                        )
+                    )
+                })
+                .expect("Responses stream has a terminal response event");
+            assert_eq!(
+                &terminal.data["response"], response,
+                "{label}: terminal Responses event differs from buffered response"
+            );
+        }
+        Protocol::Completions => panic!("Completions has no tool-call reconstruction"),
+    }
+}
+
 #[test]
-fn an_announced_call_is_omitted_when_the_response_truncates() {
+fn an_announced_call_is_recovered_and_marked_incomplete_when_the_response_truncates() {
     for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
         for cause in [
             Termination::OutputLimit,
@@ -4536,7 +4784,7 @@ fn an_announced_call_is_omitted_when_the_response_truncates() {
         ] {
             for fragment in [Some(r#"{"query":"par"#), None] {
                 let mut encoder = encoder(protocol);
-                let _ = encoder.start();
+                let mut frames = encoder.start();
                 let opening = encoder
                     .apply(
                         0,
@@ -4566,6 +4814,7 @@ fn an_announced_call_is_omitted_when_the_response_truncates() {
                     }
                     _ => unreachable!(),
                 }
+                frames.extend(opening);
                 if let Some(text) = fragment {
                     let fragments = encoder
                         .apply(
@@ -4581,6 +4830,7 @@ fn an_announced_call_is_omitted_when_the_response_truncates() {
                         1,
                         "{protocol:?} publishes one fragment frame"
                     );
+                    frames.extend(fragments);
                 }
                 let finished = encoder.finish(0, cause, 4, 0, None).unwrap();
                 assert!(!finished.is_empty(), "{protocol:?} reports its finish");
@@ -4600,36 +4850,85 @@ fn an_announced_call_is_omitted_when_the_response_truncates() {
                     ),
                     _ => unreachable!(),
                 }
+                frames.extend(finished);
                 let response = encoder.response();
+                let recovered = matches!(
+                    cause,
+                    Termination::OutputLimit | Termination::UserStop
+                );
+                if recovered {
+                    assert_stream_matches_buffered(
+                        protocol,
+                        &frames,
+                        &response,
+                        &format!("{protocol:?} {cause:?} {fragment:?}"),
+                    );
+                }
                 match protocol {
                     Protocol::Chat => {
-                        assert!(
-                            response["choices"][0]["message"]
-                                .get("tool_calls")
-                                .is_none(),
-                            "{cause:?}"
-                        );
+                        let message = &response["choices"][0]["message"];
                         let reason = if cause == Termination::OutputLimit {
                             "length"
                         } else {
                             "stop"
                         };
                         assert_eq!(response["choices"][0]["finish_reason"], reason, "{cause:?}");
+                        if recovered {
+                            let call = &message["tool_calls"][0];
+                            assert_eq!(
+                                call["function"]["arguments"],
+                                fragment.unwrap_or(""),
+                                "{cause:?}"
+                            );
+                            assert_eq!(call["status"], "incomplete", "{cause:?}");
+                            assert_eq!(
+                                message["content"],
+                                json!(fragment.unwrap_or("lookup")),
+                                "{cause:?}"
+                            );
+                        } else {
+                            assert!(
+                                message.get("tool_calls").is_none(),
+                                "{cause:?}"
+                            );
+                            assert!(message["content"].is_null(), "{cause:?}");
+                        }
                     }
                     Protocol::Messages => {
-                        assert!(
-                            response["content"].as_array().unwrap().is_empty(),
-                            "{cause:?}"
-                        );
+                        let content = response["content"].as_array().unwrap();
+                        if recovered {
+                            assert_eq!(content.len(), 2, "{cause:?}");
+                            assert_eq!(content[0]["type"], "tool_use", "{cause:?}");
+                            assert_eq!(content[0]["input"], json!({}), "{cause:?}");
+                            assert_eq!(content[0]["incomplete"], true, "{cause:?}");
+                            assert_eq!(content[1]["type"], "text", "{cause:?}");
+                            assert_eq!(
+                                content[1]["text"],
+                                fragment.unwrap_or("lookup"),
+                                "{cause:?}"
+                            );
+                            assert_ne!(response["stop_reason"], "tool_use", "{cause:?}");
+                        } else {
+                            assert!(content.is_empty(), "{cause:?}");
+                        }
                         if cause == Termination::OutputLimit {
                             assert_eq!(response["stop_reason"], "max_tokens");
                         }
                     }
                     Protocol::Responses => {
-                        assert!(
-                            response["output"].as_array().unwrap().is_empty(),
-                            "{cause:?}"
-                        );
+                        let output = response["output"].as_array().unwrap();
+                        if recovered {
+                            assert_eq!(output.len(), 1, "{cause:?}");
+                            assert_eq!(output[0]["type"], "function_call", "{cause:?}");
+                            assert_eq!(output[0]["status"], "incomplete", "{cause:?}");
+                            assert_eq!(
+                                output[0]["arguments"],
+                                fragment.unwrap_or(""),
+                                "{cause:?}"
+                            );
+                        } else {
+                            assert!(output.is_empty(), "{cause:?}");
+                        }
                         if cause == Termination::OutputLimit {
                             assert_eq!(response["status"], "incomplete");
                         }
@@ -4643,70 +4942,532 @@ fn an_announced_call_is_omitted_when_the_response_truncates() {
 
 #[test]
 fn a_truncated_second_call_keeps_the_completed_first_call() {
+    let partial = r#"{"query":"tw"#;
     for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
         for cause in [
             Termination::OutputLimit,
             Termination::UserStop,
             Termination::Cancelled,
         ] {
+            let recovered = matches!(
+                cause,
+                Termination::OutputLimit | Termination::UserStop
+            );
             let mut encoder = encoder(protocol);
-            let _ = encoder.start();
-            encoder
-                .apply(
-                    0,
-                    vec![
-                        Event::ToolBegin {
-                            index: 0,
-                            name: "lookup".into(),
-                            id: Some("call_1".into()),
-                        },
-                        Event::ToolArguments {
-                            index: 0,
-                            text: r#"{"query":"one"}"#.into(),
-                        },
-                        Event::ToolEnd { index: 0 },
-                        Event::ToolBegin {
-                            index: 1,
-                            name: "lookup".into(),
-                            id: Some("call_2".into()),
-                        },
-                        Event::ToolArguments {
-                            index: 1,
-                            text: r#"{"query":"tw"#.into(),
-                        },
-                    ],
-                )
-                .unwrap();
-            encoder.finish(0, cause, 4, 0, None).unwrap();
+            let mut frames = encoder.start();
+            frames.extend(
+                encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: r#"{"query":"one"}"#.into(),
+                            },
+                            Event::ToolEnd { index: 0 },
+                            Event::ToolBegin {
+                                index: 1,
+                                name: "lookup".into(),
+                                id: Some("call_2".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 1,
+                                text: partial.into(),
+                            },
+                        ],
+                    )
+                    .unwrap(),
+            );
+            frames.extend(encoder.finish(0, cause, 4, 0, None).unwrap());
             let response = encoder.response();
+            if recovered {
+                assert_stream_matches_buffered(
+                    protocol,
+                    &frames,
+                    &response,
+                    &format!("{protocol:?} {cause:?}"),
+                );
+            }
             match protocol {
                 Protocol::Chat => {
-                    let calls = response["choices"][0]["message"]["tool_calls"]
-                        .as_array()
-                        .unwrap();
-                    assert_eq!(calls.len(), 1, "{cause:?}");
-                    assert_eq!(calls[0]["function"]["arguments"], r#"{"query":"one"}"#);
+                    let message = &response["choices"][0]["message"];
+                    let calls = message["tool_calls"].as_array().unwrap();
                     let reason = match cause {
                         Termination::OutputLimit => "length",
                         Termination::UserStop => "stop",
                         _ => "tool_calls",
                     };
                     assert_eq!(response["choices"][0]["finish_reason"], reason, "{cause:?}");
+                    if recovered {
+                        assert_eq!(calls.len(), 2, "{cause:?}");
+                        assert_eq!(calls[0]["function"]["arguments"], r#"{"query":"one"}"#);
+                        assert!(calls[0].get("status").is_none(), "{cause:?}");
+                        assert_eq!(calls[1]["function"]["arguments"], partial, "{cause:?}");
+                        assert_eq!(calls[1]["status"], "incomplete", "{cause:?}");
+                        assert_eq!(message["content"], json!(partial), "{cause:?}");
+                    } else {
+                        assert_eq!(calls.len(), 1, "{cause:?}");
+                        assert_eq!(calls[0]["function"]["arguments"], r#"{"query":"one"}"#);
+                        assert!(message["content"].is_null(), "{cause:?}");
+                    }
                 }
                 Protocol::Messages => {
                     let content = response["content"].as_array().unwrap();
-                    assert_eq!(content.len(), 1, "{cause:?}");
-                    assert_eq!(content[0]["type"], "tool_use");
-                    assert_eq!(content[0]["input"], json!({"query": "one"}));
+                    if recovered {
+                        assert_eq!(content.len(), 3, "{cause:?}");
+                        assert_eq!(content[0]["type"], "tool_use");
+                        assert_eq!(content[0]["input"], json!({"query": "one"}));
+                        assert!(content[0].get("incomplete").is_none(), "{cause:?}");
+                        assert_eq!(content[1]["type"], "tool_use", "{cause:?}");
+                        assert_eq!(content[1]["incomplete"], true, "{cause:?}");
+                        assert_eq!(content[2]["type"], "text", "{cause:?}");
+                        assert_eq!(content[2]["text"], partial, "{cause:?}");
+                        assert_ne!(response["stop_reason"], "tool_use", "{cause:?}");
+                    } else {
+                        assert_eq!(content.len(), 1, "{cause:?}");
+                        assert_eq!(content[0]["type"], "tool_use");
+                        assert_eq!(content[0]["input"], json!({"query": "one"}));
+                    }
                 }
                 Protocol::Responses => {
                     let output = response["output"].as_array().unwrap();
-                    assert_eq!(output.len(), 1, "{cause:?}");
-                    assert_eq!(output[0]["type"], "function_call");
-                    assert_eq!(output[0]["arguments"], r#"{"query":"one"}"#);
+                    if recovered {
+                        assert_eq!(output.len(), 2, "{cause:?}");
+                        assert_eq!(output[0]["type"], "function_call");
+                        assert_eq!(output[0]["status"], "completed");
+                        assert_eq!(output[0]["arguments"], r#"{"query":"one"}"#);
+                        assert_eq!(output[1]["type"], "function_call");
+                        assert_eq!(output[1]["status"], "incomplete");
+                        assert_eq!(output[1]["arguments"], partial);
+                    } else {
+                        assert_eq!(output.len(), 1, "{cause:?}");
+                        assert_eq!(output[0]["type"], "function_call");
+                        assert_eq!(output[0]["arguments"], r#"{"query":"one"}"#);
+                    }
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+}
+
+#[test]
+fn continuation_history_excludes_incomplete_calls_and_keeps_completed_calls() {
+    use crate::server::inference::Part as InferencePart;
+    let cases = [
+        ("invalid partial JSON", r#"{"query":"par"#),
+        ("valid-looking unfinished arguments", r#"{"query":"one"}"#),
+    ];
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [Termination::OutputLimit, Termination::UserStop] {
+            for (label, fragment) in cases {
+                // A standalone incomplete call must not enter continuation
+                // history as an executable tool call. Messages may retain
+                // recovery text, which is non-executable assistant text.
+                let mut standalone = encoder(protocol);
+                let _ = standalone.start();
+                standalone
+                    .apply(
+                        0,
+                        vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: fragment.into(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+                standalone.finish(0, cause, 4, 0, None).unwrap();
+                if let Some(message) = standalone.assistant_message() {
+                    assert!(
+                        message.parts.iter().all(|part| !matches!(
+                            part,
+                            InferencePart::ToolCall { .. }
+                        )),
+                        "{protocol:?} {cause:?} {label}: incomplete call entered continuation history: \
+                         {message:?}"
+                    );
+                }
+
+                // A completed earlier call remains executable while the later
+                // unfinished call is excluded regardless of whether its
+                // partial arguments already parse as JSON.
+                let mut mixed = encoder(protocol);
+                let _ = mixed.start();
+                mixed
+                    .apply(
+                        0,
+                        vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: r#"{"query":"first"}"#.into(),
+                            },
+                            Event::ToolEnd { index: 0 },
+                            Event::ToolBegin {
+                                index: 1,
+                                name: "lookup".into(),
+                                id: Some("call_2".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 1,
+                                text: fragment.into(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+                mixed.finish(0, cause, 8, 0, None).unwrap();
+                let message = mixed
+                    .assistant_message()
+                    .expect("completed earlier call remains in continuation history");
+                let calls: Vec<_> = message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        InferencePart::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            arguments_source,
+                        } => Some((
+                            id.clone(),
+                            name.clone(),
+                            arguments.clone(),
+                            arguments_source.clone(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "{protocol:?} {cause:?} {label}: continuation history kept the incomplete \
+                     call: {message:?}"
+                );
+                assert_eq!(calls[0].0.as_deref(), Some("call_1"));
+                assert_eq!(calls[0].1, "lookup");
+                assert_eq!(calls[0].2, json!({"query":"first"}));
+                assert_eq!(
+                    calls[0].3.as_deref(),
+                    Some(r#"{"query":"first"}"#),
+                    "{protocol:?} {cause:?} {label}: completed call input changed"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn messages_truncation_preserves_partial_input_after_preceding_text() {
+    let cases = [
+        ("invalid partial JSON", r#"{"query":"par"#, json!({})),
+        (
+            "valid-looking unfinished arguments",
+            r#"{"query":"one"}"#,
+            json!({"query":"one"}),
+        ),
+    ];
+    for cause in [Termination::OutputLimit, Termination::UserStop] {
+        for (label, partial, expected_input) in &cases {
+            let mut encoder = encoder(Protocol::Messages);
+            let mut frames = encoder.start();
+            frames.extend(
+                encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::Content("I will look that up.".into()),
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: (*partial).into(),
+                            },
+                        ],
+                    )
+                    .unwrap(),
+            );
+            frames.extend(encoder.finish(0, cause, 8, 0, None).unwrap());
+            let response = encoder.response();
+            assert_stream_matches_buffered(
+                Protocol::Messages,
+                &frames,
+                &response,
+                &format!("Messages preceding text {cause:?} {label}"),
+            );
+            let content = response["content"].as_array().unwrap();
+            assert_eq!(content[0]["type"], "text");
+            assert_eq!(content[0]["text"], "I will look that up.");
+            let tool = content
+                .iter()
+                .find(|block| block["type"] == "tool_use")
+                .expect("incomplete tool_use block");
+            assert_eq!(tool["incomplete"], true, "{cause:?} {label}");
+            assert_eq!(
+                tool["partial_json"], *partial,
+                "{cause:?} {label}: generated partial input was lost from the buffered \
+                 Messages response: {response}"
+            );
+            assert_eq!(
+                tool["input"], *expected_input,
+                "{cause:?} {label}: buffered tool_use input disagrees with the generated prefix"
+            );
+            assert!(
+                !content
+                    .iter()
+                    .skip(1)
+                    .any(|block| block["type"] == "text"),
+                "{cause:?} {label}: preceding assistant text was replaced or duplicated: {response}"
+            );
+            assert_ne!(response["stop_reason"], "tool_use", "{cause:?} {label}");
+        }
+    }
+}
+
+#[test]
+fn chat_leading_whitespace_before_a_truncated_call_reconstructs_identically() {
+    for cause in [Termination::OutputLimit, Termination::UserStop] {
+        for partial in [r#"{"query":"par"#, r#"{"query":"one"}"#] {
+            let mut encoder = encoder(Protocol::Chat);
+            let mut frames = encoder.start();
+            frames.extend(
+                encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::Content(" ".into()),
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: partial.into(),
+                            },
+                        ],
+                    )
+                    .unwrap(),
+            );
+            frames.extend(encoder.finish(0, cause, 4, 0, None).unwrap());
+            let response = encoder.response();
+            assert_stream_matches_buffered(
+                Protocol::Chat,
+                &frames,
+                &response,
+                &format!("Chat leading whitespace {cause:?} {partial:?}"),
+            );
+            let message = &response["choices"][0]["message"];
+            assert_eq!(
+                message["content"],
+                json!(format!(" {partial}")),
+                "{cause:?} {partial:?}: buffered content replaced streamed whitespace"
+            );
+            let streamed_content: String = frames
+                .iter()
+                .filter_map(|frame| frame.data["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(
+                streamed_content,
+                format!(" {partial}"),
+                "{cause:?} {partial:?}"
+            );
+            assert_eq!(message["tool_calls"][0]["function"]["arguments"], partial);
+            assert_eq!(message["tool_calls"][0]["status"], "incomplete");
+        }
+    }
+}
+
+#[test]
+fn reasoning_before_a_truncated_call_is_preserved_across_stream_and_buffer() {
+    let arguments = r#"{"query":"same"}"#;
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [Termination::OutputLimit, Termination::UserStop] {
+            let mut encoder = encoder(protocol);
+            let mut frames = encoder.start();
+            frames.extend(
+                encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::Reasoning("plan before call".into()),
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: arguments.into(),
+                            },
+                        ],
+                    )
+                    .unwrap(),
+            );
+            frames.extend(encoder.finish(0, cause, 4, 0, None).unwrap());
+            let response = encoder.response();
+            assert_stream_matches_buffered(
+                protocol,
+                &frames,
+                &response,
+                &format!("{protocol:?} {cause:?}"),
+            );
+            match protocol {
+                Protocol::Chat => {
+                    let message = &response["choices"][0]["message"];
+                    assert_eq!(message["reasoning_content"], "plan before call");
+                    assert_eq!(message["content"], arguments);
+                    let call = &message["tool_calls"][0];
+                    assert_eq!(call["function"]["arguments"], arguments);
+                    assert_eq!(call["status"], "incomplete", "{cause:?}");
+                    let reason = if cause == Termination::OutputLimit {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    assert_eq!(response["choices"][0]["finish_reason"], reason);
+                }
+                Protocol::Messages => {
+                    let content = response["content"].as_array().unwrap();
+                    assert_eq!(content.len(), 3, "{cause:?}");
+                    assert_eq!(content[0]["type"], "thinking");
+                    assert_eq!(content[0]["thinking"], "plan before call");
+                    assert_eq!(content[1]["type"], "tool_use");
+                    assert_eq!(content[1]["input"], json!({"query":"same"}));
+                    assert_eq!(content[1]["incomplete"], true, "{cause:?}");
+                    assert_eq!(content[2]["type"], "text");
+                    assert_eq!(content[2]["text"], arguments);
+                    assert_ne!(response["stop_reason"], "tool_use", "{cause:?}");
+                }
+                Protocol::Responses => {
+                    let output = response["output"].as_array().unwrap();
+                    assert_eq!(output.len(), 2, "{cause:?}");
+                    assert_eq!(output[0]["type"], "reasoning");
+                    assert_eq!(output[0]["content"][0]["text"], "plan before call");
+                    assert_eq!(output[1]["type"], "function_call");
+                    assert_eq!(output[1]["status"], "incomplete", "{cause:?}");
+                    assert_eq!(output[1]["arguments"], arguments);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_tool_recovery_handles_incomplete_json_and_escaped_unicode() {
+    let cases: &[(&str, Option<&str>)] = &[
+        ("{\"input\":\"plain\"}", Some("plain")),
+        ("{\"input\":\"plain\"", Some("plain")),
+        ("{\"input\":\"plain\",", Some("plain")),
+        ("{\"input\":\"", Some("")),
+        ("{\"input\":", None),
+        ("{\"input\"", None),
+        ("{\"inp", None),
+        (r#"{"other":"\"input\":\"wrong\"","input":"right"}"#, Some("right")),
+        (r#"{"other":"\"input\":\"wrong\"","input":"right"#, Some("right")),
+        (r#"{"other":"\"input\":\"wrong\""#, None),
+        (
+            r#"{"input":"caf\u00e9 \ud83d\ude42\n\t\"\\/"}"#,
+            Some("café 🙂\n\t\"\\/"),
+        ),
+        (
+            r#"{"input":"caf\u00e9 \ud83d\ude42\n\t\"\\/"#,
+            Some("café 🙂\n\t\"\\/"),
+        ),
+        (r#"{"input":"caf\u00e9 \ud83d"#, Some("café ")),
+        (r#"{"input":"caf\u00e9 \ud83d\ude"#, Some("café ")),
+        (r#"{"input":"caf\u00e9 \ud83d\ude42"#, Some("café 🙂")),
+        (r#"{"input":"caf\u00e9"#, Some("café")),
+        (r#"{"input":"caf\u00"#, Some("caf")),
+        (r#"{"input":"caf\u0"#, Some("caf")),
+        (r#"{"input":"caf\"#, Some("caf")),
+        ("{\"input\":\"abc\\", Some("abc")),
+        (r#"{"input":"a\"b\\c"#, Some("a\"b\\c")),
+        (r#"{"input":"\ude42"#, Some("")),
+    ];
+    for (arguments, expected) in cases {
+        assert_eq!(
+            recover_custom_input(arguments),
+            expected.map(str::to_owned),
+            "recovering {arguments:?}"
+        );
+    }
+
+    for prefix in [
+        r#"{"input":"plain"#,
+        r#"{"input":"caf\u00e9 \ud83d"#,
+        r#"{"input":"caf\u00e9 \ud83d\ude42\n\t\"\\/"#,
+    ] {
+        let expected = recover_custom_input(prefix).unwrap();
+        for cause in [Termination::OutputLimit, Termination::UserStop] {
+            let mut encoder = custom_tool_encoder(ToolChoice::Auto);
+            let mut frames = encoder.start();
+            frames.extend(
+                encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: prefix.into(),
+                            },
+                        ],
+                    )
+                    .unwrap(),
+            );
+            frames.extend(encoder.finish(0, cause, 3, 0, None).unwrap());
+            let deltas: String = frames
+                .iter()
+                .filter(|frame| {
+                    frame.data["type"] == "response.custom_tool_call_input.delta"
+                })
+                .filter_map(|frame| frame.data["delta"].as_str())
+                .collect();
+            let done = frames
+                .iter()
+                .find(|frame| frame.data["type"] == "response.custom_tool_call_input.done")
+                .and_then(|frame| frame.data["input"].as_str())
+                .map(str::to_owned);
+            assert_eq!(deltas, expected, "{cause:?} {prefix:?}");
+            assert_eq!(done.as_deref(), Some(expected.as_str()), "{cause:?} {prefix:?}");
+            let done_item = frames
+                .iter()
+                .find(|frame| frame.event.as_deref() == Some("response.output_item.done"))
+                .map(|frame| frame.data["item"].clone())
+                .expect("custom item done event");
+            assert_eq!(done_item["status"], "incomplete");
+            assert_eq!(done_item["input"], json!(expected));
+            let response = encoder.response();
+            assert_eq!(response["output"], json!([done_item]), "{cause:?} {prefix:?}");
+            assert_stream_matches_buffered(
+                Protocol::Responses,
+                &frames,
+                &response,
+                &format!("custom {cause:?} {prefix:?}"),
+            );
         }
     }
 }
@@ -4738,6 +5499,7 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
             structured: false,
             start: OutputStart::Content,
             tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+            strip_tool_markup: false,
         },
     });
     let mut encoder = encoder(Protocol::Chat);
@@ -4789,51 +5551,85 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
 
 #[test]
 fn a_truncated_custom_call_closes_incomplete_without_failing_the_request() {
-    for cause in [
-        Termination::OutputLimit,
-        Termination::UserStop,
-        Termination::Cancelled,
-        Termination::ExecutionError,
-    ] {
-        // The first partial parses but fails the grammar; the second does not
-        // parse at all.
-        for partial in [r#"{"input":"nope"}"#, r#"{"input":"#] {
-            let mut encoder = custom_tool_encoder(ToolChoice::Auto);
-            let _ = encoder.start();
-            let opening = encoder
-                .apply(
-                    0,
-                    vec![
-                        Event::ToolBegin {
-                            index: 0,
-                            name: "lookup".into(),
-                            id: Some("call_1".into()),
-                        },
-                        Event::ToolArguments {
-                            index: 0,
-                            text: partial.into(),
-                        },
-                    ],
-                )
-                .unwrap();
-            assert_eq!(opening.len(), 1, "{cause:?} {partial:?}");
-            let frames = encoder.finish(0, cause, 3, 0, None).unwrap();
-            let done: Vec<_> = frames
-                .iter()
-                .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
-                .collect();
-            assert_eq!(done.len(), 1, "{cause:?} {partial:?}");
-            assert_eq!(done[0].data["item"]["type"], "custom_tool_call");
-            assert_eq!(done[0].data["item"]["status"], "incomplete");
-            assert_eq!(done[0].data["item"]["input"], "");
-            assert!(
-                !frames.iter().any(|frame| frame
-                    .event
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with("response.custom_tool_call_input"))),
-                "{cause:?} {partial:?}"
-            );
-            assert_eq!(encoder.response()["output"], json!([]), "{cause:?} {partial:?}");
+    // The first partial parses but fails the grammar; the second does not
+    // parse at all. OutputLimit and UserStop retain the generated input
+    // prefix; cancellation and execution errors still discard the call.
+    for partial in [r#"{"input":"nope"}"#, r#"{"input":"#] {
+        for cause in [
+                Termination::OutputLimit,
+                Termination::UserStop,
+                Termination::Cancelled,
+                Termination::ExecutionError,
+            ] {
+                let recovered = matches!(
+                    cause,
+                    Termination::OutputLimit | Termination::UserStop
+                );
+                let expected = if recovered && partial == r#"{"input":"nope"}"# {
+                    "nope"
+                } else {
+                    ""
+                };
+                let mut encoder = custom_tool_encoder(ToolChoice::Auto);
+                let _ = encoder.start();
+                let opening = encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: partial.into(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+                assert_eq!(opening.len(), 1, "{cause:?} {partial:?}");
+                let frames = encoder.finish(0, cause, 3, 0, None).unwrap();
+                let done: Vec<_> = frames
+                    .iter()
+                    .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
+                    .collect();
+                assert_eq!(done.len(), 1, "{cause:?} {partial:?}");
+                assert_eq!(done[0].data["item"]["type"], "custom_tool_call");
+                assert_eq!(done[0].data["item"]["status"], "incomplete");
+                assert_eq!(done[0].data["item"]["input"], expected);
+                if recovered {
+                    assert!(
+                        frames.iter().any(|frame| {
+                            frame.event.as_deref()
+                                == Some("response.custom_tool_call_input.delta")
+                                && frame.data["delta"] == expected
+                        }),
+                        "{cause:?} {partial:?}"
+                    );
+                    assert!(
+                        frames.iter().any(|frame| {
+                            frame.event.as_deref()
+                                == Some("response.custom_tool_call_input.done")
+                                && frame.data["input"] == expected
+                        }),
+                        "{cause:?} {partial:?}"
+                    );
+                    let output = encoder.response()["output"].as_array().unwrap().clone();
+                    assert_eq!(output.len(), 1, "{cause:?} {partial:?}");
+                    assert_eq!(output[0]["type"], "custom_tool_call");
+                    assert_eq!(output[0]["status"], "incomplete");
+                    assert_eq!(output[0]["input"], expected);
+                } else {
+                    assert!(
+                        !frames.iter().any(|frame| frame
+                            .event
+                            .as_deref()
+                            .is_some_and(|name| name.starts_with("response.custom_tool_call_input"))),
+                        "{cause:?} {partial:?}"
+                    );
+                    assert_eq!(encoder.response()["output"], json!([]), "{cause:?} {partial:?}");
+                }
         }
     }
 }
@@ -4842,7 +5638,7 @@ fn a_truncated_custom_call_closes_incomplete_without_failing_the_request() {
 fn an_abandoned_function_call_reports_incomplete() {
     for cause in [Termination::UserStop, Termination::Cancelled] {
         let mut encoder = encoder(Protocol::Responses);
-        let _ = encoder.start();
+        let mut all_frames = encoder.start();
         let streamed = encoder
             .apply(
                 0,
@@ -4866,7 +5662,9 @@ fn an_abandoned_function_call_reports_incomplete() {
                     == Some("response.function_call_arguments.delta")),
             "{cause:?}"
         );
+        all_frames.extend(streamed);
         let frames = encoder.finish(0, cause, 2, 0, None).unwrap();
+        all_frames.extend(frames.iter().cloned());
         let done: Vec<_> = frames
             .iter()
             .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
@@ -4882,7 +5680,22 @@ fn an_abandoned_function_call_reports_incomplete() {
                     == Some("response.function_call_arguments.done")),
             "{cause:?}"
         );
-        assert_eq!(encoder.response()["output"], json!([]), "{cause:?}");
+        let response = encoder.response();
+        if cause == Termination::UserStop {
+            assert_eq!(
+                response["output"],
+                json!([done[0].data["item"].clone()]),
+                "{cause:?}"
+            );
+            assert_stream_matches_buffered(
+                Protocol::Responses,
+                &all_frames,
+                &response,
+                "abandoned function UserStop",
+            );
+        } else {
+            assert_eq!(response["output"], json!([]), "{cause:?}");
+        }
     }
 }
 

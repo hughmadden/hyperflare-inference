@@ -157,7 +157,7 @@ mod tests {
             open: "<think>".into(), close: "</think>".into(), wrapping_newlines: 0, terminal_markers: vec![],
         });
         OutputConfig { syntax, control_tokens: vec![], content: Tags { structured: false,
-            start: if reasoning { OutputStart::Reasoning } else { OutputStart::Content }, tools: vec![] } }
+            start: if reasoning { OutputStart::Reasoning } else { OutputStart::Content }, tools: vec![], strip_tool_markup: false } }
     }
     fn encoder(protocol: Protocol, frontend: Arc<Frontend>, streaming: bool) -> Encoder {
         let mut encoder = Encoder::new(protocol, "lp".into(), "model".into(), 1, 1,
@@ -465,6 +465,7 @@ mod tests {
                 tools: vec![json!({"type":"function","function":{
                     "name":"run","parameters":{"type":"object","properties":{"text":{"type":"string"}}}
                 }})],
+                strip_tool_markup: false,
             },
         };
         for (worker, streaming) in [(false, false), (false, true), (true, false), (true, true)] {

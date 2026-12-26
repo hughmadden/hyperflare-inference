@@ -388,13 +388,33 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+enum ResponsesConfigurationUpdate {
+    Effort(Value),
+    TextFormat(Option<Constraint>, Value),
+}
+#[derive(Default)]
+struct ResponsesConfiguration {
+    updates: Vec<ResponsesConfigurationUpdate>,
+}
+impl ResponsesConfiguration {
+    fn has_text_format(&self) -> bool {
+        self.updates
+            .iter()
+            .any(|update| matches!(update, ResponsesConfigurationUpdate::TextFormat(..)))
+    }
+}
+
+fn responses_messages(
+    body: &Value,
+    allow_empty_input: bool,
+) -> Result<(Option<String>, Vec<Message>, ResponsesConfiguration)> {
     let instructions = if present(body, "instructions") {
         Some(field(body, "instructions")?.to_owned())
     } else {
         None
     };
     let mut messages: Vec<Message> = vec![];
+    let mut configuration = ResponsesConfiguration::default();
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
     } else if allow_empty_input && !present(body, "input") {
@@ -407,6 +427,30 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
+        if kind == "configuration_update" {
+            if let Some(reasoning) = item.get("reasoning").filter(|v| !v.is_null()) {
+                if !reasoning.is_object() {
+                    return Err("configuration_update.reasoning must be a JSON object".into());
+                }
+                if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
+                    configuration
+                        .updates
+                        .push(ResponsesConfigurationUpdate::Effort(effort.clone()));
+                }
+            }
+            if let Some(text) = item.get("text").filter(|v| !v.is_null()) {
+                if !text.is_object() {
+                    return Err("configuration_update.text must be a JSON object".into());
+                }
+                if present(text, "format") {
+                    let format = responses_text_format_value(&text["format"])?;
+                    configuration
+                        .updates
+                        .push(ResponsesConfigurationUpdate::TextFormat(format.0, format.1));
+                }
+            }
+            continue;
+        }
         let (role, parts) = match kind {
             "message" => (
                 serde_json::from_value(item["role"].clone()).map_err(|_| "invalid input role")?,
@@ -513,7 +557,7 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
             });
         }
     }
-    Ok((instructions, messages))
+    Ok((instructions, messages, configuration))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
     if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
@@ -608,27 +652,16 @@ fn thinking_budget(value: &Value) -> Result<u32> {
     Ok(budget)
 }
 
-fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Value)>> {
-    if !present(body, "text") {
-        return Ok(None);
-    }
-    let text = &body["text"];
-    if !text.is_object() {
-        return Err("text must be a JSON object".into());
-    }
-    if !present(text, "format") {
-        return Ok(None);
-    }
-    let format = &text["format"];
+fn responses_text_format_value(format: &Value) -> Result<(Option<Constraint>, Value)> {
     if !format.is_object() {
         return Err("text.format must be a JSON object".into());
     }
     match field(format, "type")? {
-        "text" => Ok(Some((None, json!({"type": "text"})))),
-        "json_object" => Ok(Some((
+        "text" => Ok((None, json!({"type": "text"}))),
+        "json_object" => Ok((
             Some(Constraint::JsonObject),
             json!({"type": "json_object"}),
-        ))),
+        )),
         "json_schema" => {
             let schema = format
                 .get("schema")
@@ -644,10 +677,59 @@ fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Val
             if present(format, "strict") {
                 echoed["strict"] = json!(flag(format, "strict", false)?);
             }
-            Ok(Some((Some(Constraint::Json(schema.clone())), echoed)))
+            Ok((Some(Constraint::Json(schema.clone())), echoed))
         }
         _ => Err(unsupported("unsupported output format")),
     }
+}
+
+fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Value)>> {
+    if !present(body, "text") {
+        return Ok(None);
+    }
+    let text = &body["text"];
+    if !text.is_object() {
+        return Err("text must be a JSON object".into());
+    }
+    if !present(text, "format") {
+        return Ok(None);
+    }
+    Ok(Some(responses_text_format_value(&text["format"])?))
+}
+
+fn apply_effort(
+    options: &mut Options,
+    protocol: Protocol,
+    chat_nested_effort: bool,
+    effort: &Value,
+) -> Result<()> {
+    let native = match effort.as_str() {
+        Some("none") => {
+            options.effort = None;
+            options
+                .template
+                .insert("enable_thinking".into(), false.into());
+            None
+        }
+        Some("minimal") => Some(Effort::Minimal),
+        Some("low") => Some(Effort::Low),
+        Some("medium") if protocol == Protocol::Chat && !chat_nested_effort => {
+            Some(Effort::Medium)
+        }
+        Some("medium" | "high") => Some(Effort::High),
+        Some("xhigh" | "max") => Some(Effort::Max),
+        _ if protocol == Protocol::Chat && !chat_nested_effort => None,
+        _ => return Err("unsupported reasoning effort".into()),
+    };
+    if let Some(native) = native {
+        options.effort = Some(native);
+        if protocol == Protocol::Responses {
+            options
+                .template
+                .insert("enable_thinking".into(), true.into());
+        }
+    }
+    Ok(())
 }
 
 fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
@@ -754,68 +836,60 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         None
     };
     if let Some(effort) = effort.filter(|v| !v.is_null()) {
-        let native = match effort.as_str() {
-            Some("none") => {
-                options
-                    .template
-                    .insert("enable_thinking".into(), false.into());
-                None
-            }
-            Some("minimal") => Some(Effort::Minimal),
-            Some("low") => Some(Effort::Low),
-            Some("medium") if protocol == Protocol::Chat && !chat_nested_effort => {
-                Some(Effort::Medium)
-            }
-            Some("medium" | "high") => Some(Effort::High),
-            Some("xhigh" | "max") => Some(Effort::Max),
-            _ if protocol == Protocol::Chat && !chat_nested_effort => None,
-            _ => return Err("unsupported reasoning effort".into()),
-        };
-        if let Some(native) = native {
-            options.effort = Some(native);
-            if protocol == Protocol::Responses {
-                options
-                    .template
-                    .insert("enable_thinking".into(), true.into());
-            }
-        }
+        apply_effort(&mut options, protocol, chat_nested_effort, effort)?;
     }
-    if protocol == Protocol::Messages && present(body, "thinking") {
-        let enabled = match field(&body["thinking"], "type")? {
-            "disabled" => false,
-            "enabled" | "adaptive" => true,
-            _ => return Err("unsupported thinking mode".into()),
-        };
-        options
-            .template
-            .insert("enable_thinking".into(), enabled.into());
-        if let Some(budget) = body["thinking"].get("budget_tokens").filter(|v| !v.is_null()) {
-            let budget = budget
-                .as_u64()
-                .ok_or("thinking budget must be a positive integer")?;
-            if budget == 0 {
-                return Err("thinking budget must be positive".into());
-            }
-            if enabled {
-                if options
-                    .thinking_budget
-                    .is_some_and(|value| value.tokens() != budget)
-                {
-                    return Err(
-                        "thinking_token_budget and thinking.budget_tokens must match".into(),
-                    );
+    if protocol == Protocol::Messages {
+        if present(body, "thinking") {
+            let enabled = match field(&body["thinking"], "type")? {
+                "disabled" => false,
+                "enabled" | "adaptive" => true,
+                _ => return Err("unsupported thinking mode".into()),
+            };
+            options
+                .template
+                .insert("enable_thinking".into(), enabled.into());
+            if let Some(budget) = body["thinking"].get("budget_tokens").filter(|v| !v.is_null()) {
+                let budget = budget
+                    .as_u64()
+                    .ok_or("thinking budget must be a positive integer")?;
+                if budget == 0 {
+                    return Err("thinking budget must be positive".into());
                 }
-                options
-                    .thinking_budget
-                    .get_or_insert(ThinkingBudget::Advisory(budget));
+                if enabled {
+                    if options
+                        .thinking_budget
+                        .is_some_and(|value| value.tokens() != budget)
+                    {
+                        return Err(
+                            "thinking_token_budget and thinking.budget_tokens must match".into(),
+                        );
+                    }
+                    if let Some(limit) = options.output_limit
+                        && budget >= limit
+                    {
+                        return Err(format!(
+                            "thinking.budget_tokens ({budget}) must be less than max_tokens ({limit})"
+                        )
+                        .into());
+                    }
+                    options
+                        .thinking_budget
+                        .get_or_insert(ThinkingBudget::Advisory(budget));
+                }
+                options.effort.get_or_insert(if budget <= 5000 {
+                    Effort::Low
+                } else if budget <= 20000 {
+                    Effort::High
+                } else {
+                    Effort::Max
+                });
             }
-            options.effort.get_or_insert(if budget <= 5000 {
-                Effort::Low
-            } else if budget <= 20000 {
-                Effort::High
-            } else {
-                Effort::Max
-            });
+        } else {
+            // Anthropic Messages omits thinking to disable extended thinking;
+            // the DeepSeek frontend would otherwise default to thinking mode on.
+            options
+                .template
+                .insert("enable_thinking".into(), false.into());
         }
     }
     let withheld_chat_effort = protocol == Protocol::Chat
@@ -848,6 +922,52 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 .ok_or("chat_template_kwargs must be an object")?
                 .clone(),
         );
+    }
+    if protocol == Protocol::Chat {
+        let thinking = match body.get("thinking").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::Bool(enabled)) => Some(*enabled),
+            Some(Value::Object(object)) => {
+                if object.get("budget_tokens").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "thinking.budget_tokens is not supported on Chat Completions; use thinking_token_budget"
+                            .into(),
+                    );
+                }
+                Some(match object.get("type").and_then(Value::as_str) {
+                    Some("disabled") => false,
+                    Some("enabled" | "adaptive") => true,
+                    Some(_) => return Err("unsupported thinking mode".into()),
+                    None => {
+                        return Err(
+                            "thinking.type must be enabled, adaptive, or disabled".into(),
+                        );
+                    }
+                })
+            }
+            Some(_) => return Err("thinking must be a boolean or object".into()),
+        };
+        let reasoning_enabled = match body
+            .get("reasoning")
+            .filter(|v| v.is_object())
+            .and_then(|reasoning| reasoning.get("enabled"))
+            .filter(|v| !v.is_null())
+        {
+            None => None,
+            Some(Value::Bool(enabled)) => Some(*enabled),
+            Some(_) => return Err("reasoning.enabled must be boolean".into()),
+        };
+        if let (Some(thinking), Some(reasoning)) = (thinking, reasoning_enabled)
+            && thinking != reasoning
+        {
+            return Err("thinking and reasoning.enabled conflict".into());
+        }
+        if let Some(enabled) = thinking.or(reasoning_enabled) {
+            options
+                .template
+                .entry("enable_thinking".to_owned())
+                .or_insert(json!(enabled));
+        }
     }
     Ok((options, text_format))
 }
@@ -1043,30 +1163,39 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     let parallel_tool_calls = flag(&body, "parallel_tool_calls", true)?;
     let disable_parallel_tool_use = flag(&body["tool_choice"], "disable_parallel_tool_use", false)?;
     let parallel_tool_calls = parallel_tool_calls && !disable_parallel_tool_use;
-    reject(
-        &body,
-        &[
-            "audio",
-            "mcp_servers",
-            "container",
-            "max_tool_calls",
-        ],
-    )?;
+    reject(&body, &["audio", "max_tool_calls"])?;
     if protocol != Protocol::Chat {
         reject(&body, &["prediction"])?;
+    }
+    if protocol == Protocol::Messages {
+        for key in ["mcp_servers", "container"] {
+            if present(&body, key)
+                && body[key] != false
+                && body[key] != "auto"
+                && !matches!(&body[key], Value::Array(items) if items.is_empty())
+            {
+                return Err(unsupported(format!("{key} is not supported")));
+            }
+        }
+    } else {
+        reject(&body, &["mcp_servers", "container"])?;
     }
     if present(&body, "context_management") {
         let context = &body["context_management"];
         let preserve = protocol == Protocol::Messages
             && context.as_object().is_some_and(|v| v.len() == 1)
             && context["edits"].as_array().is_some_and(|edits| {
-                edits
-                    .iter()
-                    .all(|edit| edit == &json!({"type":"clear_thinking_20251015","keep":"all"}))
+                edits.iter().all(|edit| {
+                    edit.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                        kind.strip_prefix("clear_thinking_").is_some_and(|date| {
+                            !date.is_empty() && date.bytes().all(|b| b.is_ascii_digit())
+                        })
+                    })
+                })
             });
         if !preserve {
             return Err(unsupported(
-                "context_management supports only preserving all thinking; server-side context edits are not supported",
+                "context_management supports only clear_thinking_<date> edits; server-side context edits are not supported",
             ));
         }
     }
@@ -1102,7 +1231,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
         }
     }
-    let (mut options, text_format) = options(&body, protocol)?;
+    let (mut options, mut text_format) = options(&body, protocol)?;
     if protocol == Protocol::Chat {
         options.prediction = parse_prediction(body.get("prediction"));
     }
@@ -1124,8 +1253,22 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             Input::Conversation(messages)
         }
         Protocol::Responses => {
-            let (inst, mut messages) =
+            let (inst, mut messages, configuration) =
                 responses_messages(&body, previous_response_id.is_some())?;
+            if configuration.has_text_format() && present(&body, "grammar") {
+                return Err("grammar and output format are mutually exclusive".into());
+            }
+            for update in configuration.updates {
+                match update {
+                    ResponsesConfigurationUpdate::Effort(effort) => {
+                        apply_effort(&mut options, Protocol::Responses, false, &effort)?;
+                    }
+                    ResponsesConfigurationUpdate::TextFormat(constraint, echoed) => {
+                        options.constraint = constraint;
+                        text_format = Some(echoed);
+                    }
+                }
+            }
             if previous_response_id.is_none()
                 && let Some(ref text) = inst
             {
@@ -2108,7 +2251,7 @@ mod native_prompt_tests {
                 (6000, Effort::High),
                 (21000, Effort::Max),
             ] {
-                let mut body = json!({"max_tokens":64,"messages":[{"role":"user","content":"Hello"}],
+                let mut body = json!({"max_tokens":30000,"messages":[{"role":"user","content":"Hello"}],
                     "thinking":{"type":mode,"budget_tokens":budget}});
                 let decoded = decode(Protocol::Messages, body.clone(), false).unwrap();
                 assert_eq!(
@@ -2149,7 +2292,6 @@ mod native_prompt_tests {
 
     #[test]
     fn messages_budget_errors_and_large_values_preserve_messages_semantics() {
-        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
         let mut body = json!({"max_tokens":32,"messages":[{"role":"user","content":"Hello"}],
             "thinking":{"type":"enabled","budget_tokens":null}});
         assert_eq!(
@@ -2171,24 +2313,14 @@ mod native_prompt_tests {
         }
         let budget = u64::MAX;
         body["thinking"]["budget_tokens"] = json!(budget);
-        let decoded = decode(Protocol::Messages, body.clone(), false).unwrap();
-        assert_eq!(
-            decoded.request.options.thinking_budget,
-            Some(ThinkingBudget::Advisory(budget))
+        let error = decode(Protocol::Messages, body.clone(), false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("budget_tokens") && error.contains("max_tokens"),
+            "{error}"
         );
-        assert_eq!(decoded.request.options.effort, Some(Effort::Max));
-        let prepared = crate::server::request::prepare_inference(
-            &frontend,
-            None,
-            &compiler,
-            &config,
-            &decoded.request,
-            0,
-            false,
-        )
-        .unwrap();
-        assert!(prepared.prompt.reasoning_cut.is_none());
-        assert_eq!(prepared.prompt.max_new_tokens, 32);
         body["thinking_token_budget"] = json!(16);
         assert!(
             decode(Protocol::Messages, body.clone(), false)
@@ -2552,7 +2684,7 @@ mod native_prompt_tests {
             let (frontend, compiler, config) = native(encoder);
             let decoded = decode(
                 Protocol::Messages,
-                json!({"model":config.model_id,"max_tokens":32,
+                json!({"model":config.model_id,"max_tokens":8000,
                 "thinking":{"type":"enabled","budget_tokens":4000},
                 "messages":[{"role":"user","content":"Hello"}]}),
                 false,
@@ -2825,6 +2957,7 @@ mod native_prompt_tests {
                     let chat = render(
                         Protocol::Chat,
                         json!({
+                            "enable_thinking": false,
                             "messages": [
                                 {"role": "user", "content": "Run"},
                                 {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "exec", "arguments": "{}"}}]},
@@ -2848,6 +2981,7 @@ mod native_prompt_tests {
                         let responses = render(
                             Protocol::Responses,
                             json!({
+                                "enable_thinking": false,
                                 "input": [
                                     {"role": "user", "content": "Run"},
                                     {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
@@ -3302,7 +3436,7 @@ mod native_prompt_tests {
         let messages_high = decode(
             Protocol::Messages,
             json!({
-                "max_tokens": 32,
+                "max_tokens": 6032,
                 "messages": [{"role": "user", "content": "Hello"}],
                 "thinking": {"type": "enabled", "budget_tokens": 6000}
             }),
@@ -3351,7 +3485,7 @@ mod native_prompt_tests {
         let messages_low = decode(
             Protocol::Messages,
             json!({
-                "max_tokens": 32,
+                "max_tokens": 2032,
                 "messages": [{"role": "user", "content": "Hello"}],
                 "thinking": {"type": "enabled", "budget_tokens": 2000}
             }),
@@ -3715,13 +3849,13 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
                 }
             }
         ]);
-        // DSML compiles generation-time RequestGrammar when apply_patch is active (auto/required/named),
-        // and skips tool grammar when tool_choice is none or selects only the free tool.
+        // DSML compiles generation-time RequestGrammar when apply_patch is active (auto/required/named)
+        // and for named non-strict function selection (DSF-B034), skipping tool grammar on none.
         for (tool_choice, expect_grammar) in [
             (json!("auto"), true),
             (json!("required"), true),
             (json!({"type": "custom", "name": "apply_patch"}), true),
-            (json!({"type": "function", "name": "exec_command"}), false),
+            (json!({"type": "function", "name": "exec_command"}), true),
             (json!("none"), false),
         ] {
             let decoded = decode(
@@ -4945,6 +5079,7 @@ SOURCE: /[\s\S]+/
             Protocol::Messages,
             json!({
                 "max_tokens": 8,
+                "thinking": {"type": "enabled"},
                 "messages": [
                     {"role": "user", "content": "Run"},
                     {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "exec", "input": {}}]},

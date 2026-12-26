@@ -8,7 +8,8 @@ use flare_selene::{
     JobId, Layout, PublishedCheckpoint,
     disk::{DiskThread, Faults},
     disk_store::{
-        DiskStore, DiskTransport, FetchSegment, RECORDS_IN_FLIGHT, Staged, TransportEvent,
+        DiskStore, DiskTransport, FetchCancel, FetchSegment, RECORDS_IN_FLIGHT, Staged,
+        TransportEvent,
     },
     record::Header,
     slab::SlabPool,
@@ -52,6 +53,9 @@ impl DiskTransport for Paced {
         ticket: &flare_selene::InboundTicket,
     ) -> flare_selene::Result<()> {
         self.0.fetch(id, plan, ticket)
+    }
+    fn cancel_fetch(&mut self, id: JobId) -> flare_selene::Result<FetchCancel> {
+        self.0.cancel_fetch(id)
     }
     fn truncate(&mut self, id: JobId, path: PathBuf, length: u64) -> flare_selene::Result<()> {
         self.0.truncate(id, path, length)

@@ -659,6 +659,34 @@ impl Bootstrap {
             scheduling_policy.prefill_merge_min_rows = value.as_u64().and_then(|v| usize::try_from(v).ok())
                 .ok_or("scheduler_prefill_merge_min_rows must be a nonnegative integer")?;
         }
+        if let Some(value) = object.get("scheduler_prefix_coalesce_wait_fraction") {
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "scheduler_prefix_coalesce_wait_fraction",
+            )?;
+            scheduling_policy.prefix_coalesce_wait_fraction = value
+                .as_f64()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or("scheduler_prefix_coalesce_wait_fraction must be finite and nonnegative")?;
+        }
+        for (name, field) in [
+            (
+                "scheduler_prefix_coalesce_min_wait_ms",
+                &mut scheduling_policy.prefix_coalesce_min_wait_ms,
+            ),
+            (
+                "scheduler_prefix_coalesce_max_wait_ms",
+                &mut scheduling_policy.prefix_coalesce_max_wait_ms,
+            ),
+        ] {
+            if let Some(value) = object.get(name) {
+                reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
+                *field = value
+                    .as_u64()
+                    .ok_or_else(|| format!("{name} must be a nonnegative integer"))?;
+            }
+        }
+        scheduling_policy.validate_prefix_policy()?;
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
             reject_for_diffusion(
                 model.contract.is_diffusion_only(),

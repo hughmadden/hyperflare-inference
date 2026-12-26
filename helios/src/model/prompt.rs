@@ -554,6 +554,7 @@ pub fn prepare_output_state(
             structured,
             start,
             tools,
+            strip_tool_markup: false,
         },
     };
     Ok((

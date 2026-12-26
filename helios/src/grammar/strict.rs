@@ -78,6 +78,7 @@ pub(crate) struct ToolGrammarPlan<'a> {
     pub single_call: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum AnswerConstraint<'a> {
     JsonObject,
     Json(&'a Value),
@@ -88,7 +89,7 @@ pub(super) fn grammar_err(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Grammar, message.into())
 }
 
-fn valid_wire_ident(name: &str) -> bool {
+pub(crate) fn valid_wire_ident(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && !name.chars().any(|c| {
@@ -3042,8 +3043,12 @@ impl GrammarCompiler {
         };
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer && !plan.require_call {
             push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
         }
@@ -3238,7 +3243,7 @@ impl GrammarCompiler {
             "\"<\" <[{dsml_id}]> {}",
             serde_json::to_string(&format!("{block_tag}>")).unwrap()
         );
-        if has_structured_answer {
+        if has_structured_answer || plan.require_call {
             rules.push_str(&format!("tools_entry: {open_block_tok} tool_after_open\n"));
         } else {
             let forbid = serde_json::to_string(dsml_str).unwrap();
@@ -4118,6 +4123,7 @@ mod tests {
                     tools: vec![
                         json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                     ],
+                    strip_tool_markup: false,
                 },
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -4239,6 +4245,7 @@ mod tests {
                 tools: vec![
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let glm_env = OutputPipeline::grammar_envelope(&glm_cfg).unwrap();
@@ -4383,6 +4390,7 @@ mod tests {
                 tools: vec![
                     json!({"type":"function","function":{"name":"tree","parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -5320,6 +5328,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":"free"}})],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -5448,6 +5457,7 @@ mod tests {
                 tools: vec![
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -5521,6 +5531,7 @@ mod tests {
                 tools: vec![
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -5580,6 +5591,7 @@ mod tests {
                 tools: vec![
                     json!({"type":"function","function":{"name":"weather","strict":true,"parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -5656,6 +5668,7 @@ mod tests {
                 tools: vec![json!({"type":"function","function":{
                     "name":"weather","strict":true,"parameters":schema
                 }})],
+                strip_tool_markup: false,
             },
         }
     }
@@ -5892,6 +5905,7 @@ mod tests {
                 tools: vec![
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -6041,6 +6055,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","strict":true,"parameters":zero_schema}}),
                     json!({"type":"function","function":{"name":"lookup","strict":true,"parameters":city_schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -6207,6 +6222,7 @@ mod tests {
                         "type": "function",
                         "function": {"name": "audit", "strict": true, "parameters": big_schema}
                     })],
+                    strip_tool_markup: false,
                 },
             };
             let e = OutputPipeline::grammar_envelope(&cfg).unwrap();
@@ -6298,6 +6314,7 @@ mod tests {
                     "type": "function",
                     "function": {"name": "audit", "strict": true, "parameters": big_schema}
                 })],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&cfg).unwrap();
@@ -6385,6 +6402,7 @@ mod tests {
                     }),
                     json!({"type": "function", "function": {"name": "free"}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -6543,6 +6561,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"free"}}),
                     json!({"type":"function","function":{"name":"weather","strict":true,"parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -6780,6 +6799,7 @@ mod tests {
                     tools: vec![
                         json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                     ],
+                    strip_tool_markup: false,
                 },
             };
             let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
@@ -6878,6 +6898,7 @@ mod tests {
                 tools: vec![json!({"type":"function","function":{
                     "name":"note","strict":true,"parameters":schema
                 }})],
+                strip_tool_markup: false,
             },
         };
         let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
@@ -7195,6 +7216,7 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"apply_patch","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
+                    strip_tool_markup: false,
                 },
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -7343,6 +7365,7 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"apply_patch","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
+                    strip_tool_markup: false,
                 },
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -7474,6 +7497,7 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"apply_patch","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
+                    strip_tool_markup: false,
                 },
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -7580,6 +7604,7 @@ eof_line: \"*** End of File\" LF
                     tools: vec![
                         json!({"type":"function","function":{"name":"sql_query","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
+                    strip_tool_markup: false,
                 },
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -7649,6 +7674,7 @@ eof_line: \"*** End of File\" LF
                     structured: false,
                     start: OutputStart::Content,
                     tools: vec![],
+                    strip_tool_markup: false,
                 },
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -7752,6 +7778,7 @@ eof_line: \"*** End of File\" LF
                     json!({"type":"function","function":{"name":"get_weather","parameters":schema}}),
                     json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let qwen_env = OutputPipeline::grammar_envelope(&qwen_cfg).unwrap();
@@ -7832,6 +7859,7 @@ eof_line: \"*** End of File\" LF
                 tools: vec![
                     json!({"type":"function","function":{"name":"get_weather","parameters":schema}}),
                 ],
+                strip_tool_markup: false,
             },
         };
         let glm_env = OutputPipeline::grammar_envelope(&glm_cfg).unwrap();
@@ -8078,6 +8106,7 @@ SOURCE: /[\s\S]+/
                 structured: false,
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":tool}})],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -8122,6 +8151,7 @@ SOURCE: /[\s\S]+/
                 structured: false,
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":tool}})],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
@@ -8165,6 +8195,7 @@ SOURCE: /[\s\S]+/
                 structured: false,
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":tool}})],
+                strip_tool_markup: false,
             },
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();

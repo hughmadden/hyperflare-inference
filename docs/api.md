@@ -572,19 +572,43 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   closing before `string`, caps UTF-8 name+arguments at `1 MiB` (enforced on
   the crossing append without retracting streamed fragments), discards text
   after the closing calls block, and switches to verbatim structured answers
-  once answer content starts. Tagged parsers emit only complete envelopes;
-  truncated announced calls omit from buffered bodies (except natural EOS) and
-  report `incomplete` on Responses (empty input for custom calls), failing
-  required/named `tool_choice` with HTTP 500 or terminal SSE error. At natural
-  completion only, non-strict calls omitting their wrapper closer recover when
-  arguments are self-delimited with no trailing non-whitespace: GLM (≥1 closed
+  once answer content starts. Tagged parsers emit only complete envelopes.
+  When an output limit or client stop interrupts an announced non-strict call,
+  streaming and buffered responses preserve the same call and generated partial
+  input with an explicit incomplete marker: Chat keeps `tool_calls[].status =
+  "incomplete"` with `length`/`stop`; Messages keeps the `tool_use` block with
+  `incomplete: true`, a JSON object `input` when the generated prefix already
+  parses as an object (otherwise `{}`), the exact generated argument text in
+  `partial_json`, and a stop reason other than `tool_use`; Responses keeps the
+  item with `status: "incomplete"` and recovers the maximal valid custom input
+  prefix across JSON and Unicode escapes. Chat and Messages append the generated
+  call text as assistant text content when no assistant text exists; with
+  preceding assistant text, Chat keeps the raw arguments in the incomplete call,
+  Messages keeps them in `partial_json`, and the preceding text is unchanged.
+  Incomplete calls are non-executable: canonical assistant history used by
+  `previous_response_id` continuation omits them (including valid-looking
+  arguments and prefixes that parse as JSON) while retaining text, reasoning,
+  and completed earlier calls, so an incomplete call is never replayed as an
+  ordinary tool call. The Chat `tool_calls[].status`, Messages
+  `tool_use.incomplete`, `content_block_stop.incomplete`, and buffered
+  `tool_use.partial_json` fields are additive nonstandard markers; clients that
+  execute tool calls must check the incomplete marker first, and clients with
+  strict OpenAI or Anthropic schemas may ignore unknown fields or reject them.
+  Completed earlier calls remain intact. Required/named `tool_choice` still
+  fails with HTTP 500 or a terminal SSE error when only an incomplete call
+  exists. Natural EOS still errors; cancellation and execution errors discard
+  announced unfinished calls; strict calls are buffered until validated and
+  omitted on limit/stop. At natural completion only, non-strict calls omitting
+  their wrapper closer recover when arguments are self-delimited with no
+  trailing non-whitespace: GLM (≥1 closed
   `<arg_key>...</arg_key><arg_value>...</arg_value>` without `</tool_call>`),
   function-tag (≥1 closed `<parameter=...>...</parameter>` without `</function>`
   or closed by `</tool_call>`), Gemma 4 (balanced `{...}` without `<tool_call|>`),
   MiniMax XML (≥1 closed parameter without `</invoke>` or closed by
   `</tool_call>`), and `TAGGED_JSON` (complete JSON object, `arguments`
   object/JSON-object string/null/omitted `{}`). Bare headers, undecided openers,
-  unclosed args, strict calls, and limit/stop-truncated calls never recover.
+  unclosed args, strict calls, and limit/stop-truncated calls never recover as
+  complete calls.
   Literal outer closers inside non-JSON values stay argument text under the
   `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from
   parameter values; MiMo keeps values verbatim. XTML retains the original text
@@ -599,7 +623,13 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   implicitly ends reasoning; Qwen `<tool_call>`/`<function=` and GLM
   `<tool_call>` open a call only with a valid header + parameter/closer (Gemma 4
   `<|tool_call>`, MiniMax, and `TAGGED_JSON` always open; missing `</parameter>`
-  closes at the next parameter/function boundary). Output limits report `length`
+  closes at the next parameter/function boundary). Undecided Qwen/GLM opener
+  headers count whitespace toward a 1024-byte bound and settle as text
+  deterministically independent of chunk partitioning. DeepSeek DSML output
+  chunks use `PlainTokens` whenever control tokens exist, so an explicit
+  thinking-end close matches only a dedicated thinking-end token; a DSML
+  control configuration without that token keeps ordinary `</think>` spelling
+  inside reasoning. Output limits report `length`
   (Chat/Completions), `max_tokens` (Messages), or `incomplete`/`max_output_tokens`
   (Responses), overriding completed tool calls; otherwise completed calls
   report `tool_calls`/`tool_use`, string stops report Messages `stop_sequence`,
@@ -610,11 +640,20 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
   shows only that tool, hides answer text (keeping reasoning and usage), fails
-  on wrong-tool calls, and requires ≥1 completed call. `"required"` adds a
+  on wrong-tool calls, and requires ≥1 completed call. `"none"` suppresses
+  reply-time tool calls; when offered tools are still present, DSML tool-call
+  markup in the response is recognized and stripped rather than leaked as
+  assistant content, including repeated tool-call blocks separated by prose.
+  `"required"` adds a
   system instruction on Jinja/TMLv0, and both required and named choices
   require a completed declared call (missing -> HTTP 500 or terminal SSE
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
-  opens the DSML block only in non-thinking mode.
+  opens the DSML block only in non-thinking mode. When the prompt does not
+  pre-open the DSML block, DeepSeek V4/V4.1 required and named selection attach
+  a DSML tool-call grammar that enters the tool block directly after reasoning
+  without preceding prose (unless prevented by assistant continuation, custom
+  token stops, `ignore_eos`, a Lark answer grammar, or a selected tool name
+  that is not a valid wire identifier).
   Qwen/ChatML, GLM, TMLv0 and `DELIMITED_ARGS_JSON` constrain required and
   named calls during generation even for non-strict tools. Non-strict arguments
   still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional
@@ -695,7 +734,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
   incomplete calls, EOS inside errors). Active strict tools, generation-constrained
-  tool choices, compiled custom tool grammars and structured output constraints
+  tool choices (including DSML required/named tool grammars entering the tool block
+  directly after reasoning without preceding prose), compiled custom tool grammars
+  and structured output constraints
   attach a whole-generation grammar enforced across both
   reasoning and answer spans: cores declaring `Execution.grammar_delivery`
   evaluate conditional bitmasks asynchronously mid-graph at full speculative
@@ -732,8 +773,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   downscaling for history); framing tokens count in `prompt_tokens` not
   `multimodal_tokens.image`. Full-span prefix hits skip vision graphs; partial
   hits recompute; host cache skips decode/preprocess without persistent GPU
-  embeddings. On Messages: `context_management` accepts `clear_thinking_20251015`
-  with `keep: "all"` only; `cache_control` on the first four user-message
+  embeddings. On Messages: `context_management` accepts `clear_thinking_<date>`
+  edits with any `keep` value as ignored server-side no-ops; other edit
+  families are refused; `cache_control` on the first four user-message
   `text`/`image`/`tool_result` blocks marks advisory checkpoint candidates
   without overriding anchor priority
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
@@ -784,6 +826,17 @@ transient `timings` extension) or HTTP 404 `not_found_error`.
 `{"id": "...", "object": "response.deleted", "deleted": true}` (or HTTP 404
 `not_found_error`). Both routes require the configured serving API key and
 bypass generation admission slots.
+
+Responses input accepts `configuration_update` items carrying `reasoning`
+and/or `text` objects. Each update is validated in input order: a malformed
+section or unsupported `reasoning.effort` rejects the request even when a later
+update is valid. `reasoning.effort` overrides request-level effort in input
+order; `none` clears any previous effort and disables thinking. `text.format`
+overrides the request-level output format, and a later `{"type":"text"}` update
+resets a structured format. The `previous_response_id` entry stores
+conversation items and the rendered prefix without request options, so
+configuration updates apply to the request that carries them and do not inherit
+across chained turns.
 
 `GET /v1/responses` accepts WebSocket upgrades (enforcing browser origin
 validation unconditionally and API key authentication when configured, bounded
@@ -924,7 +977,15 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   stops (`stop_token_ids`, `stop_token_sequences`), and `ignore_eos` cannot be
   combined with output constraints.
   String stops (`stop`, `stop_sequences`): `<= 4` nonempty strings totaling
-  `<= 4,096` UTF-8 bytes. Token stops (`stop_token_ids`, `stop_token_sequences`):
+  `<= 4,096` UTF-8 bytes. When generation starts in reasoning, string stops
+  apply only after reasoning ends, whether at its close marker or at an
+  implicit tool-boundary opener the output parser recognizes, so a stop string
+  written inside reasoning does not terminate the response or suppress visible
+  content. DeepSeek DSML reasons end at the parser's segmented opener, a plain
+  `<` followed by the DSML control token; compact and spaced call tags match
+  under either prepared contract spelling, while ordinary tokens that merely
+  spell the control token do not end reasoning.
+  Token stops (`stop_token_ids`, `stop_token_sequences`):
   explicit vocab IDs, `<= 16` nonempty sequences of `<= 64` tokens; matched
   tokens omit from presentation, pending prefixes buffer, and host stop cancels
   remaining scheduling and discards unpublished private candidate tokens without
@@ -946,7 +1007,8 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   does not reject. On Messages,
   `thinking.budget_tokens` enforces the same hard cap on supported formats
   (must match `thinking_token_budget` if both present; `<= 5,000` -> low,
-  `<= 20,000` -> high, `> 20,000` -> max unless `output_config.effort` wins).
+  `<= 20,000` -> high, `> 20,000` -> max unless `output_config.effort` wins;
+  an explicit `budget_tokens` must be less than `max_tokens`).
   Named levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) map
   per encoder: Qwen `low/medium/xhigh`, GLM/Kimi `low/high/max` (Kimi K3 ignores
   thinking-off, default `max`), TMLv0 `medium=0.7` on Chat vs `high=0.9` on

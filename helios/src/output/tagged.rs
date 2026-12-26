@@ -26,6 +26,9 @@ pub struct OutputConfig {
     pub structured: bool,
     pub start: OutputStart,
     pub tools: Vec<Value>,
+    /// Recognize DSML tool-call markup under tool_choice=none and strip it
+    /// instead of returning it as content, without emitting tool calls.
+    pub strip_tool_markup: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -982,6 +985,20 @@ impl<D: ToolDialect> TaggedOutput<D> {
     }
 }
 
+/// Maximum bytes of an unfinished tool-call opener header that may remain
+/// undecided. A longer header cannot become a valid call start, so opener
+/// classification settles to plain text and stops retains bounded state.
+pub(crate) const MAX_UNDECIDED_HEADER_BYTES: usize = 1024;
+
+/// Longest prefix of `text` fitting in `max` bytes without splitting a UTF-8 character.
+pub(super) fn bounded_prefix(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(super) fn partial_marker(text: &str, markers: &[&str]) -> usize {
     let mut best = 0;
     for marker in markers {
@@ -1275,6 +1292,7 @@ mod tests {
             structured: false,
             start: OutputStart::Content,
             tools: vec![serde_json::json!({"function": {"name": "a"}})],
+            strip_tool_markup: false,
         });
         let first = parser.push(Input::Text("<T>a</T><T>b,c")).unwrap();
         assert_eq!(parser.calls, 1);
@@ -1295,6 +1313,7 @@ mod tests {
             structured: false,
             start: OutputStart::Content,
             tools: vec![serde_json::json!({"function": {"name": "maybe"}})],
+            strip_tool_markup: false,
         });
         assert!(undecided.push(Input::Text("<T>maybe")).unwrap().is_empty());
         assert!(undecided.finish(Termination::Eos).is_err());
@@ -1445,6 +1464,7 @@ mod tests {
                     }
                 }
             })],
+            strip_tool_markup: false,
         };
         let payload = concat!(
             "Applying edit.\n\n<tool_call>\n<function=patch>\n",

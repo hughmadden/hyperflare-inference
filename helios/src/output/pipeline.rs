@@ -167,6 +167,21 @@ impl OutputPipeline {
         }
     }
 
+    /// Whether `text`, beginning with this tagged dialect's tool opener, starts
+    /// a call (`Some(true)`), remains literal prose (`Some(false)`), or needs
+    /// more text (`None`).
+    pub(crate) fn tool_opener_starts_call(kind: ToolParserKind, text: &str) -> Option<bool> {
+        use super::tagged::ToolDialect;
+        match kind {
+            ToolParserKind::QwenCoder => super::chatml::FunctionTags::<true>::starts_call(text),
+            ToolParserKind::GlmArgumentTags => super::argument_tags::ArgumentTags::starts_call(text),
+            ToolParserKind::MiniMaxXml => super::minimax_xml::MiniMaxXml::starts_call(text),
+            ToolParserKind::GemmaCall => super::gemma_call::GemmaCall::starts_call(text),
+            ToolParserKind::TaggedJson => super::tagged_json::TaggedJson::starts_call(text),
+            _ => Some(true),
+        }
+    }
+
     /// The markers of the framing that `tool` writes, each of which must be one tokenizer token.
     pub(crate) fn envelope_markers(tool: &ToolParser) -> Vec<&str> {
         match tool.kind {
@@ -428,6 +443,7 @@ mod tests {
                 structured,
                 start: crate::output::tagged::OutputStart::Content,
                 tools,
+                strip_tool_markup: false,
             },
         });
         let mut output = Accumulator::new("contract".into());
@@ -469,6 +485,7 @@ mod tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![json!({"function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             },
         };
         let mut parser = OutputPipeline::new(config(syntax.clone()));
@@ -590,6 +607,7 @@ mod tests {
                     start: crate::output::tagged::OutputStart::Content,
                     structured: false,
                     tools: tools.clone(),
+                    strip_tool_markup: false,
                 },
             };
             let mut parser = OutputPipeline::new(config);
@@ -633,6 +651,7 @@ mod tests {
                 start: crate::output::tagged::OutputStart::Reasoning,
                 structured: true,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         };
         assert_eq!(
@@ -684,6 +703,7 @@ mod tests {
                     start,
                     structured: false,
                     tools: tools.clone(),
+                    strip_tool_markup: false,
                 },
             });
             let mut output = Accumulator::new("gemma".into());
@@ -734,6 +754,7 @@ mod tests {
                 start: reasoning,
                 structured: true,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -779,6 +800,7 @@ mod tests {
                 structured: false,
                 start,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         });
         let mut output = Accumulator::new("delimited".into());
@@ -828,6 +850,7 @@ mod tests {
                 structured: false,
                 start,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         });
         let mut output = Accumulator::new("delimiters".into());
@@ -1035,6 +1058,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         });
         let mut composer = String::new();
@@ -1165,6 +1189,7 @@ mod tests {
                         structured: false,
                         start,
                         tools: vec![],
+                        strip_tool_markup: false,
                     },
                 });
                 let mut events = parser.push(Input::Text("plan")).unwrap();
@@ -1674,6 +1699,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -1738,6 +1764,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -1762,6 +1789,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -1784,6 +1812,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -1836,6 +1865,7 @@ mod tests {
                 structured: false,
                 start: super::super::tagged::OutputStart::Content,
                 tools: vec![json!({"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}})],
+                strip_tool_markup: false,
             },
         };
         let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
@@ -1909,6 +1939,7 @@ mod tests {
                 structured: true,
                 start: super::super::tagged::OutputStart::Content,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         };
         let envelope = OutputPipeline::grammar_envelope(&config).unwrap();

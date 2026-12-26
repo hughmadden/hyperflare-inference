@@ -55,11 +55,17 @@ struct Call {
     ended: bool,
 }
 
+pub(crate) struct ChatRecovery {
+    pub content_added: Option<String>,
+    pub incomplete_calls: Vec<usize>,
+}
+
 pub(crate) struct Accumulator {
     id: String,
     content: String,
     reasoning: String,
     calls: Vec<Call>,
+    allow_unfinished: bool,
 }
 impl Accumulator {
     pub(crate) fn new(id: String) -> Self {
@@ -68,6 +74,7 @@ impl Accumulator {
             content: String::new(),
             reasoning: String::new(),
             calls: Vec::new(),
+            allow_unfinished: false,
         }
     }
     #[cfg(test)]
@@ -161,7 +168,7 @@ impl Accumulator {
         Ok(deltas)
     }
     pub(crate) fn finish(&self) -> Result<()> {
-        if self.calls.iter().any(|call| !call.ended) {
+        if !self.allow_unfinished && self.calls.iter().any(|call| !call.ended) {
             return Err("incomplete emitted tool call".into());
         }
         Ok(())
@@ -172,13 +179,56 @@ impl Accumulator {
             self.calls.pop();
         }
     }
+    /// Retain an unfinished call announced before a truncating stop or output
+    /// limit, mark it incomplete, and add recoverable content when the turn has
+    /// no assistant text yet.
+    pub(crate) fn recover_truncated_call(&mut self) -> ChatRecovery {
+        let incomplete_calls: Vec<usize> = self
+            .calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, call)| (!call.ended).then_some(index))
+            .collect();
+        if incomplete_calls.is_empty() {
+            return ChatRecovery {
+                content_added: None,
+                incomplete_calls,
+            };
+        }
+        self.allow_unfinished = true;
+        let content_added = if self.content.trim().is_empty() {
+            let call = &self.calls[*incomplete_calls.last().unwrap()];
+            let recovered = if call.arguments.trim().is_empty() {
+                call.name.clone()
+            } else {
+                call.arguments.clone()
+            };
+            // Streaming already published any whitespace-only content prefix.
+            // Append the recovered text instead of replacing it so the
+            // buffered message and concatenated stream deltas stay equal.
+            self.content.push_str(&recovered);
+            Some(recovered)
+        } else {
+            None
+        };
+        ChatRecovery {
+            content_added,
+            incomplete_calls,
+        }
+    }
     pub(crate) fn message(&self) -> Value {
         let mut message = json!({"role":"assistant","content":if self.content.is_empty(){Value::Null}else{Value::String(self.content.clone())}});
         if !self.reasoning.is_empty() {
             message["reasoning_content"] = Value::String(self.reasoning.clone());
         }
         if !self.calls.is_empty() {
-            message["tool_calls"] = Value::Array(self.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect());
+            message["tool_calls"] = Value::Array(self.calls.iter().map(|call| {
+                let mut value = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}});
+                if !call.ended {
+                    value["status"] = json!("incomplete");
+                }
+                value
+            }).collect());
         }
         message
     }
@@ -592,6 +642,9 @@ pub(crate) mod tests {
                 if index == calls.len() {
                     calls.push(json!({"id":call["id"],"type":call["type"],"function":{"name":call["function"]["name"],"arguments":""}}));
                 }
+                if let Some(status) = call["status"].as_str() {
+                    calls[index]["status"] = json!(status);
+                }
                 if let Some(args) = call["function"]["arguments"].as_str() {
                     let prior = calls[index]["function"]["arguments"]
                         .as_str()
@@ -634,7 +687,7 @@ pub(crate) mod tests {
         let config = crate::output::OutputConfig { syntax,
             control_tokens: [0,2,3,5,8].map(|id| (id, pieces[id as usize].into())).to_vec(),
             content: OutputConfig { start: OutputStart::RecipientHeader, structured: false,
-                tools: vec![json!({"function":{"name":"lookup"}})] },
+                tools: vec![json!({"function":{"name":"lookup"}})], strip_tool_markup: false },
         };
         let mut streamed = Presentation::<OutputPipeline>::new(&frontend, &[99], config.clone(), "tml".into());
         let mut collected = Presentation::<OutputPipeline>::new(&frontend, &[99], config, "tml".into());
@@ -669,6 +722,7 @@ pub(crate) mod tests {
             tools: vec![
                 json!({"function":{"name":"lookup","parameters":{"properties":{"query":{"type":"string"},"data":{"type":"object"}}}}}),
             ],
+            strip_tool_markup: false,
         };
         let mut streamed =
             Presentation::<ChatMlOutput>::new(&frontend, &[99], config.clone(), "test".into());
@@ -750,6 +804,55 @@ pub(crate) mod tests {
                 }])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn truncated_call_recovery_appends_to_streamed_whitespace_content() {
+        let mut output = Accumulator::new("x".into());
+        let mut deltas = output
+            .apply(vec![Event::Content(" ".into())])
+            .unwrap();
+        deltas.extend(
+            output
+                .apply(vec![
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some("call_1".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: r#"{"query":"par"#.into(),
+                    },
+                ])
+                .unwrap(),
+        );
+        let recovery = output.recover_truncated_call();
+        assert_eq!(
+            recovery.content_added.as_deref(),
+            Some(r#"{"query":"par"#)
+        );
+        assert_eq!(recovery.incomplete_calls, vec![0]);
+        if let Some(content) = recovery.content_added.clone() {
+            deltas.push(json!({"content": content}));
+        }
+        for call_index in &recovery.incomplete_calls {
+            deltas.push(json!({
+                "tool_calls":[{"index":call_index,"status":"incomplete"}]
+            }));
+        }
+        assert_eq!(deltas[0]["content"], " ");
+        assert_eq!(
+            reconstruct(&deltas),
+            output.message(),
+            "buffered content must retain the streamed whitespace prefix"
+        );
+        assert_eq!(output.message()["content"], r#" {"query":"par"#);
+        assert_eq!(
+            output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"query":"par"#
+        );
+        assert_eq!(output.message()["tool_calls"][0]["status"], "incomplete");
     }
 
     #[test]
@@ -1096,6 +1199,7 @@ pub(crate) mod tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             }),
         );
         for token in [0, 1, 2] {
@@ -1194,6 +1298,7 @@ pub(crate) mod tests {
             tools: vec![
                 json!({"function":{"name":"lookup","parameters":{"properties":{"query":{"type":"string"}}}}}),
             ],
+            strip_tool_markup: false,
         };
         let mut streamed =
             Presentation::<ChatMlOutput>::new(&frontend, &[99], config.clone(), "stop".into());
@@ -1290,6 +1395,7 @@ pub(crate) mod tests {
                 start: crate::output::tagged::OutputStart::Content,
                 structured: false,
                 tools: vec![],
+                strip_tool_markup: false,
             };
             let mut presentation =
                 Presentation::<ChatMlOutput>::new(&frontend, &[99], config, "mixed".into());
@@ -1697,6 +1803,7 @@ pub(super) enum Block {
         name: String,
         arguments: String,
         ended: bool,
+        incomplete: bool,
     },
 }
 #[derive(Clone, Debug)]
@@ -1715,6 +1822,10 @@ pub(super) struct ResponseOutput {
 impl ResponseOutput {
     pub fn has_tools(&self) -> bool {
         !self.calls.is_empty()
+    }
+    pub fn has_open_text(&self) -> bool {
+        self.open
+            .is_some_and(|index| matches!(self.blocks.get(index), Some(Block::Text(_))))
     }
     pub fn text(&self) -> String {
         self.blocks
@@ -1764,6 +1875,24 @@ impl ResponseOutput {
             self.blocks.pop();
             self.calls.pop();
         }
+    }
+    pub fn abandoned_index(&self) -> Option<usize> {
+        self.abandoned
+    }
+    pub fn clear_abandoned(&mut self) {
+        if let Some(index) = self.abandoned.take() {
+            self.calls.retain(|call_index| *call_index != index);
+        }
+    }
+    pub fn mark_incomplete(&mut self, index: usize) {
+        if let Block::Tool { incomplete, .. } = &mut self.blocks[index] {
+            *incomplete = true;
+        }
+    }
+    pub fn append_text(&mut self, text: String) -> usize {
+        let index = self.blocks.len();
+        self.blocks.push(Block::Text(text));
+        index
     }
     pub fn apply(&mut self, event: Event, request_id: &str) -> Result<Vec<Change>> {
         let mut changes = vec![];
@@ -1821,6 +1950,7 @@ impl ResponseOutput {
                     name,
                     arguments: String::new(),
                     ended: false,
+                    incomplete: false,
                 });
                 self.calls.push(i);
                 self.open = Some(i);
@@ -1894,6 +2024,7 @@ mod logprob_retention_tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         };
         let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
@@ -1957,6 +2088,7 @@ mod logprob_retention_tests {
         let config = OutputConfig { syntax, control_tokens: vec![], content: Tags {
             structured: false, start: OutputStart::Content,
             tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+            strip_tool_markup: false,
         } };
         let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
         decoder.track_logprobs(&frontend, true);

@@ -247,6 +247,9 @@ impl Fixture {
             ignore_eos: false,
             cache_salt: None,
             grammar: None,
+            reasoning_start: None,
+            reasoning_end_markers: Vec::new(),
+            reasoning_close_spelling: true,
             tml_guard: None,
         }
     }
@@ -293,6 +296,7 @@ impl Fixture {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                coalesce_wait: PrefixCoalesceWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
             },
@@ -662,6 +666,7 @@ fn budget_cut(close: u32, after: u32) -> ReasoningCut {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
             control_tokens: vec![(close, close_text.into())],
         }),
@@ -1010,6 +1015,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
                     structured: false,
                     start: OutputStart::RecipientFrame,
                     tools: vec![],
+                    strip_tool_markup: false,
                 },
                 control_tokens: vec![
                     (model_tok, "<|message_model|>".into()),
@@ -3187,6 +3193,242 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
         RequestPhase::Decode
     );
     assert_eq!(fixture.metrics.snapshot(false).prefill_tokens, 0);
+}
+
+#[test]
+fn admission_gpu_prefix_histogram_records_original_gpu_lookup_length() {
+    // GPU miss followed by a host restore must record zero GPU prefix tokens, not the
+    // host-restored token count.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+        let before = fixture.metrics.snapshot(false);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().reused_prompt_tokens(),
+            70
+        );
+        let after = fixture.metrics.snapshot(false);
+        assert_eq!(
+            after.admission_gpu_prefix_samples,
+            before.admission_gpu_prefix_samples + 1
+        );
+        assert_eq!(
+            after.admission_gpu_prefix_tokens, before.admission_gpu_prefix_tokens,
+            "GPU miss + 70-token host restore was recorded as GPU prefix tokens"
+        );
+        let rendered = fixture.metrics.render();
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_sum 0\n"));
+    }
+
+    // GPU 64-token lookup extended by a host restore to 128 tokens records only the
+    // original 64-token GPU lookup length.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 256;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let _checkpoint = unpinned_checkpoint(&mut worker, 5, 64);
+        let (incoming, _generation, mut hit) =
+            incoming_with_hit(&fixture, vec![5; 130], 4, 128);
+        hit.pages = 1;
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let before = fixture.metrics.snapshot(false);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().reused_prompt_tokens(),
+            128
+        );
+        let after = fixture.metrics.snapshot(false);
+        assert_eq!(
+            after.admission_gpu_prefix_samples,
+            before.admission_gpu_prefix_samples + 1
+        );
+        assert_eq!(
+            after.admission_gpu_prefix_tokens,
+            before.admission_gpu_prefix_tokens + 64,
+            "GPU 64-token lookup extended by host restore to 128 tokens recorded 128"
+        );
+        let rendered = fixture.metrics.render();
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_sum 64\n"));
+    }
+}
+
+#[test]
+fn admission_gpu_prefix_histogram_deduplicates_worker_requeue() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let _checkpoint = unpinned_checkpoint(&mut worker, 7, 64);
+    let (incoming, _generation) = fixture.incoming(vec![7; 70], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let before = fixture.metrics.snapshot(false);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 64);
+    assert_eq!(live.gpu_lookup_tokens(), 64);
+    let first = fixture.metrics.snapshot(false);
+    assert_eq!(first.admission_gpu_prefix_samples, before.admission_gpu_prefix_samples + 1);
+    assert_eq!(first.admission_gpu_prefix_tokens, before.admission_gpu_prefix_tokens + 64);
+
+    // Cancel and requeue through the worker rescinded-assignment path, then readmit.
+    // The requeued assignment must not record a second histogram sample or token total.
+    worker.scheduler.cancel(handle).unwrap();
+    worker.requeue(handle, false);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let readmitted = worker.active.iter().flatten().next().unwrap().request;
+    assert_ne!(readmitted, handle);
+    let live = worker.scheduler.request(readmitted).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 64);
+    assert_eq!(live.gpu_lookup_tokens(), 64);
+    let after = fixture.metrics.snapshot(false);
+    assert_eq!(
+        after.admission_gpu_prefix_samples, first.admission_gpu_prefix_samples,
+        "worker requeue recorded a duplicate histogram sample"
+    );
+    assert_eq!(
+        after.admission_gpu_prefix_tokens, first.admission_gpu_prefix_tokens,
+        "worker requeue double-counted GPU lookup tokens in histogram sum"
+    );
+    let rendered = fixture.metrics.render();
+    assert!(rendered.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+    assert!(rendered.contains("flare_admission_gpu_prefix_tokens_sum 64\n"));
+}
+fn coalescing_worker<'a>(
+    fixture: &'a Fixture,
+    receiver: mpsc::Receiver<WorkerMessage>,
+) -> Worker<'a> {
+    let mut worker = fixture.worker(receiver);
+    let mut policy = crate::scheduler::PolicyConfig::throughput();
+    policy.prefix_coalesce_wait_fraction = 1.5;
+    policy.prefix_coalesce_min_wait_ms = 50;
+    policy.prefix_coalesce_max_wait_ms = 1000;
+    worker.scheduler.configure_policy(policy).unwrap();
+    worker
+}
+
+fn coalescing_pair(fixture: &Fixture) -> (Incoming, Generation, Incoming, Generation) {
+    let leader_tokens = vec![7u32; 64];
+    let follower_tokens: Vec<u32> = leader_tokens
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(8).take(32))
+        .collect();
+    let (leader, leader_generation) = fixture.incoming(leader_tokens, 4);
+    let (follower, follower_generation) = fixture.incoming(follower_tokens, 4);
+    (leader, leader_generation, follower, follower_generation)
+}
+
+#[test]
+fn prefix_coalesce_publication_wakes_follower_with_gpu_prefix_hit() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (leader, _leader_generation, follower, _follower_generation) =
+        coalescing_pair(&fixture);
+    sender
+        .send(WorkerMessage::Text(vec![leader, follower]))
+        .unwrap();
+    let mut worker = coalescing_worker(&fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let leader_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].coalesce_wait.is_waiting());
+
+    // Drive the leader through init, prefill, and boundary snapshot publication.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    let follower_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != leader_handle)
+        .expect("follower must be admitted after leader publication");
+    let live = worker.scheduler.request(follower_handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 64);
+    assert_eq!(live.gpu_lookup_tokens(), 64);
+    assert!(worker.active(follower_handle).unwrap().incoming.coalesce_wait.completed);
+}
+
+#[test]
+fn prefix_coalesce_timeout_admits_follower_cold_once() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (leader, _leader_generation, follower, _follower_generation) =
+        coalescing_pair(&fixture);
+    sender
+        .send(WorkerMessage::Text(vec![leader, follower]))
+        .unwrap();
+    let mut worker = coalescing_worker(&fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let leader_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].coalesce_wait.is_waiting());
+
+    // Deterministic deadline expiry without sleeping.
+    worker.pending[0].coalesce_wait.deadline =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    let follower_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != leader_handle)
+        .expect("timed-out follower must be admitted");
+    let live = worker.scheduler.request(follower_handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 0);
+    assert_eq!(live.gpu_lookup_tokens(), 0);
+    assert!(worker.active(follower_handle).unwrap().incoming.coalesce_wait.completed);
+}
+
+#[test]
+fn prefix_coalesce_leader_cancellation_wakes_follower() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (leader, leader_generation, follower, _follower_generation) =
+        coalescing_pair(&fixture);
+    sender
+        .send(WorkerMessage::Text(vec![leader, follower]))
+        .unwrap();
+    let mut worker = coalescing_worker(&fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let leader_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].coalesce_wait.is_waiting());
+
+    leader_generation.cancelled.store(true, Ordering::Release);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    let follower_handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(follower_handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 0);
+    assert_eq!(live.gpu_lookup_tokens(), 0);
+    assert!(worker.active(follower_handle).unwrap().incoming.coalesce_wait.completed);
+    assert!(
+        worker.scheduler.request(leader_handle).is_err(),
+        "cancelled leader must be removed before follower admission"
+    );
 }
 
 #[test]
@@ -8174,6 +8416,9 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
+        reasoning_start: None,
+        reasoning_end_markers: Vec::new(),
+        reasoning_close_spelling: true,
         tml_guard: None,
         ignore_eos: false,
         cache_salt: None,
@@ -10107,6 +10352,7 @@ fn reasoning_output_config(
             structured: true,
             start,
             tools: vec![],
+            strip_tool_markup: false,
         },
     }
 }
@@ -22243,6 +22489,9 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
+        reasoning_start: None,
+        reasoning_end_markers: Vec::new(),
+        reasoning_close_spelling: true,
         tml_guard: None,
         ignore_eos: false,
         cache_salt: None,

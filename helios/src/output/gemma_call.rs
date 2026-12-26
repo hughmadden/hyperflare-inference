@@ -545,6 +545,7 @@ mod tests {
                     structured: false,
                     start: OutputStart::Content,
                     tools: tools.clone(),
+                    strip_tool_markup: false,
                 });
                 let mut output = Accumulator::new("gemma-eos".into());
                 for part in [&text[..split], &text[split..]] {
@@ -580,6 +581,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             });
             parser.push(Input::Text(invalid)).unwrap();
             assert!(parser.finish(Termination::Eos).is_err(), "{invalid:?}");
@@ -594,6 +596,7 @@ mod tests {
                     "properties":{"n":{"type":"integer"}}
                 }}}),
             ],
+            strip_tool_markup: false,
         });
         strict_parser
             .push(Input::Text("<|tool_call>call:lookup{n:3}"))
@@ -611,6 +614,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             });
             parser
                 .push(Input::Text("<|tool_call>call:lookup{n:3}"))
@@ -638,6 +642,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("gemma-literal-close".into());
             for part in [&text[..split], &text[split..]] {
@@ -665,6 +670,7 @@ mod tests {
             structured: false,
             start: OutputStart::Content,
             tools: tools.clone(),
+            strip_tool_markup: false,
         });
         let mut output = Accumulator::new("gemma-char-by-char".into());
         let mut char_buf = [0u8; 4];
@@ -692,6 +698,7 @@ mod tests {
             structured: false,
             start: OutputStart::Content,
             tools: tools.clone(),
+            strip_tool_markup: false,
         });
         let pushed = parser.push(Input::Text(
             "<|tool_call>call:lookup{q:<|\"|>unfinished<tool_call|>",
@@ -705,6 +712,7 @@ mod tests {
             structured: false,
             start: OutputStart::Content,
             tools,
+            strip_tool_markup: false,
         });
         let mut output = Accumulator::new("gemma-linear".into());
         for chunk in large.as_bytes().chunks(4096) {

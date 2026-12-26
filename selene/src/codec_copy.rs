@@ -65,7 +65,7 @@ struct DirectSlabState {
     row_offset: usize,
     page_dir: Vec<(PackedUnit, usize)>,
     row_dir: Vec<(PackedUnit, usize)>,
-    overflowed: bool,
+    error: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -99,10 +99,7 @@ impl CaptureWindow {
         if self.try_push_direct(&unit, &bytes) {
             return;
         }
-        self.units
-            .lock()
-            .unwrap()
-            .push(CaptureSlot { unit, bytes });
+        self.units.lock().unwrap().push(CaptureSlot { unit, bytes });
     }
 
     /// Write an encoded unit directly into the target DRAM slabs on the calling
@@ -131,7 +128,12 @@ impl CaptureWindow {
         let cap = addrs.len().saturating_mul(target.slab_bytes);
         let start = {
             let mut st = target.state.lock().unwrap();
-            if st.overflowed {
+            if st.error.is_some() {
+                return true;
+            }
+            // Compaction reads the length from the directory, not the reservation.
+            if bytes.is_empty() || unit.stored_length != bytes.len() as u64 {
+                st.error = Some("direct slab capture has invalid stored length");
                 return true;
             }
             let offset = if is_page {
@@ -139,14 +141,10 @@ impl CaptureWindow {
             } else {
                 &mut st.row_offset
             };
-            let Some(end) = offset.checked_add(bytes.len()) else {
-                st.overflowed = true;
+            let Some(end) = offset.checked_add(bytes.len()).filter(|&end| end <= cap) else {
+                st.error = Some("direct slab capture exceeded allocated slab capacity");
                 return true;
             };
-            if end > cap {
-                st.overflowed = true;
-                return true;
-            }
             let start = *offset;
             *offset = end;
             if is_page {
@@ -168,14 +166,19 @@ impl CaptureWindow {
         &self,
     ) -> Option<
         std::result::Result<
-            (Vec<(PackedUnit, usize)>, usize, Vec<(PackedUnit, usize)>, usize),
+            (
+                Vec<(PackedUnit, usize)>,
+                usize,
+                Vec<(PackedUnit, usize)>,
+                usize,
+            ),
             &'static str,
         >,
     > {
         let target = self.direct.as_ref()?;
         let mut st = target.state.lock().unwrap();
-        if st.overflowed {
-            return Some(Err("direct slab capture exceeded allocated slab capacity"));
+        if let Some(error) = st.error {
+            return Some(Err(error));
         }
         let mut page_dir = std::mem::take(&mut st.page_dir);
         let mut row_dir = std::mem::take(&mut st.row_dir);
@@ -340,13 +343,9 @@ pub(crate) fn dedup_capture_slots(slots: &mut Vec<CaptureSlot>) {
     let mut kept: Vec<CaptureSlot> = Vec::with_capacity(slots.len());
     let mut group_start = 0usize;
     for slot in std::mem::take(slots) {
-        if kept
-            .get(group_start)
-            .is_some_and(|first| {
-                first.unit.kind != slot.unit.kind
-                    || first.unit.logical_index != slot.unit.logical_index
-            })
-        {
+        if kept.get(group_start).is_some_and(|first| {
+            first.unit.kind != slot.unit.kind || first.unit.logical_index != slot.unit.logical_index
+        }) {
             group_start = kept.len();
         }
         if let Some(existing) = kept[group_start..]
@@ -373,14 +372,10 @@ unsafe fn slabs_equal(
         let within_a = off_a % slab_bytes;
         let idx_b = off_b / slab_bytes;
         let within_b = off_b % slab_bytes;
-        let take = len
-            .min(slab_bytes - within_a)
-            .min(slab_bytes - within_b);
+        let take = len.min(slab_bytes - within_a).min(slab_bytes - within_b);
         // SAFETY: caller owns immutable read access across both ranges inside `addrs`.
-        let a =
-            unsafe { std::slice::from_raw_parts((addrs[idx_a] + within_a) as *const u8, take) };
-        let b =
-            unsafe { std::slice::from_raw_parts((addrs[idx_b] + within_b) as *const u8, take) };
+        let a = unsafe { std::slice::from_raw_parts((addrs[idx_a] + within_a) as *const u8, take) };
+        let b = unsafe { std::slice::from_raw_parts((addrs[idx_b] + within_b) as *const u8, take) };
         if a != b {
             return false;
         }
@@ -391,19 +386,37 @@ unsafe fn slabs_equal(
     true
 }
 
-unsafe fn read_from_slabs(addrs: &[usize], slab_bytes: usize, mut src_off: usize, dst: &mut [u8]) {
-    let mut dst_pos = 0usize;
-    let mut remaining = dst.len();
-    while remaining > 0 {
-        let idx = src_off / slab_bytes;
-        let within = src_off % slab_bytes;
-        let take = remaining.min(slab_bytes - within);
-        // SAFETY: caller owns read access to `[src_off, src_off + dst.len())` inside `addrs`.
-        let src = unsafe { std::slice::from_raw_parts((addrs[idx] + within) as *const u8, take) };
-        dst[dst_pos..dst_pos + take].copy_from_slice(src);
-        src_off += take;
-        dst_pos += take;
-        remaining -= take;
+/// Slide a packet toward the start of a possibly fragmented slab list.
+///
+/// # Safety
+/// The caller must exclusively own both ranges in a list of distinct, writable slabs.
+unsafe fn slide_packet(
+    addrs: &[usize],
+    slab_bytes: usize,
+    mut src: usize,
+    mut dst: usize,
+    mut len: usize,
+) {
+    assert!(
+        dst < src,
+        "packet slide must move toward the start of the slabs"
+    );
+    while len > 0 {
+        let from = src % slab_bytes;
+        let to = dst % slab_bytes;
+        let take = len.min(slab_bytes - from).min(slab_bytes - to);
+        // SAFETY: neither span crosses a slab boundary. A hole can be smaller
+        // than the packet, so copy forward and allow overlap within a slab.
+        unsafe {
+            std::ptr::copy(
+                (addrs[src / slab_bytes] + from) as *const u8,
+                (addrs[dst / slab_bytes] + to) as *mut u8,
+                take,
+            );
+        }
+        src += take;
+        dst += take;
+        len -= take;
     }
 }
 
@@ -412,7 +425,8 @@ unsafe fn read_from_slabs(addrs: &[usize], slab_bytes: usize, mut src_off: usize
 /// duplicate was eliminated, and returning the number of slabs required.
 ///
 /// # Safety
-/// The caller must hold exclusive mutable ownership of `addrs` covering `[0, written_end)`.
+/// The caller must exclusively own distinct writable slabs covering `[0, written_end)`.
+/// The directory must describe disjoint, initialized reservations within that range.
 unsafe fn dedup_and_compact_slabs(
     addrs: &[usize],
     slab_bytes: usize,
@@ -430,21 +444,26 @@ unsafe fn dedup_and_compact_slabs(
     let mut kept: Vec<(PackedUnit, usize)> = Vec::with_capacity(original_len);
     let mut group_start = 0usize;
     for (unit, offset) in dir.drain(..) {
-        if kept
-            .get(group_start)
-            .is_some_and(|(first, _)| {
-                first.kind != unit.kind || first.logical_index != unit.logical_index
-            })
-        {
+        if kept.get(group_start).is_some_and(|(first, _)| {
+            first.kind != unit.kind || first.logical_index != unit.logical_index
+        }) {
             group_start = kept.len();
         }
         let duplicate = kept[group_start..].iter_mut().find(|(k, k_off)| {
             units_metadata_match(k, &unit)
                 && unsafe {
-                    slabs_equal(addrs, slab_bytes, *k_off, offset, unit.stored_length as usize)
+                    slabs_equal(
+                        addrs,
+                        slab_bytes,
+                        *k_off,
+                        offset,
+                        unit.stored_length as usize,
+                    )
                 }
         });
-        if let Some((existing, _)) = duplicate {
+        if let Some((existing, first_offset)) = duplicate {
+            // Keep the lowest rank's metadata but the earliest identical bytes.
+            *first_offset = (*first_offset).min(offset);
             merge_replicas(existing, &unit);
         } else {
             kept.push((unit, offset));
@@ -454,24 +473,24 @@ unsafe fn dedup_and_compact_slabs(
         *dir = kept;
         return written_end.div_ceil(slab_bytes);
     }
-    let total_bytes: usize = kept.iter().map(|(u, _)| u.stored_length as usize).sum();
-    let mut compact = vec![0u8; total_bytes];
-    let mut cursor = 0usize;
+    // Reservations follow rank arrival, not logical page order. In reservation
+    // order each destination ends at or before the next unread packet.
+    kept.sort_unstable_by_key(|(_, offset)| *offset);
+    let mut cursor = 0;
     for (unit, offset) in &mut kept {
         let len = unit.stored_length as usize;
-        // SAFETY: all original offsets remain untouched until every kept unit is copied out.
-        unsafe {
-            read_from_slabs(addrs, slab_bytes, *offset, &mut compact[cursor..cursor + len]);
+        if *offset != cursor {
+            // SAFETY: all comparisons finished, and the unpublished record owns
+            // these disjoint reservations until the directory is returned.
+            unsafe { slide_packet(addrs, slab_bytes, *offset, cursor, len) };
+            *offset = cursor;
         }
-        *offset = cursor;
         cursor += len;
     }
-    // SAFETY: reads from `addrs` have finished and `total_bytes <= written_end <= capacity`.
-    unsafe {
-        write_to_slabs(addrs, slab_bytes, 0, &compact);
-    }
+    // Restore and spill gather by offset in canonical directory order.
+    kept.sort_unstable_by_key(|(u, _)| (u.kind, u.logical_index, u.stored_rank));
     *dir = kept;
-    total_bytes.div_ceil(slab_bytes)
+    cursor.div_ceil(slab_bytes)
 }
 
 /// Copy `bytes` into `addrs` starting at byte offset `dst_off` across fixed-size slabs.
@@ -555,8 +574,14 @@ mod tests {
         const ORIG: u64 = 4096;
         let mut page_slabs: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; SLAB_BYTES]).collect();
         let mut row_slabs: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; SLAB_BYTES]).collect();
-        let page_addrs: Vec<usize> = page_slabs.iter_mut().map(|s| s.as_mut_ptr() as usize).collect();
-        let row_addrs: Vec<usize> = row_slabs.iter_mut().map(|s| s.as_mut_ptr() as usize).collect();
+        let page_addrs: Vec<usize> = page_slabs
+            .iter_mut()
+            .map(|s| s.as_mut_ptr() as usize)
+            .collect();
+        let row_addrs: Vec<usize> = row_slabs
+            .iter_mut()
+            .map(|s| s.as_mut_ptr() as usize)
+            .collect();
 
         let win = CaptureWindow::with_slabs(page_addrs.clone(), row_addrs.clone(), SLAB_BYTES);
         let mla_pkt = vec![0xAAu8; 40];
@@ -600,13 +625,13 @@ mod tests {
 
         // Verify compacted bytes and v4 PackedLayout validity across all 4 ranks.
         let mut buf = vec![0u8; 40];
-        unsafe { read_from_slabs(&page_addrs, SLAB_BYTES, page_dir[0].1, &mut buf) };
+        crate::memory::read_from_slabs(&page_addrs, SLAB_BYTES, page_dir[0].1, &mut buf);
         assert_eq!(buf, mla_pkt);
         let mut buf2 = vec![0u8; 36];
-        unsafe { read_from_slabs(&page_addrs, SLAB_BYTES, page_dir[2].1, &mut buf2) };
+        crate::memory::read_from_slabs(&page_addrs, SLAB_BYTES, page_dir[2].1, &mut buf2);
         assert_eq!(buf2, gqa_b);
         let mut rbuf = vec![0u8; 30];
-        unsafe { read_from_slabs(&row_addrs, SLAB_BYTES, row_dir[0].1, &mut rbuf) };
+        crate::memory::read_from_slabs(&row_addrs, SLAB_BYTES, row_dir[0].1, &mut rbuf);
         assert_eq!(rbuf, row_pkt);
 
         let mut units: Vec<PackedUnit> = page_dir.into_iter().map(|(u, _)| u).collect();
@@ -618,7 +643,83 @@ mod tests {
             };
             4
         ];
-        PackedLayout::new(PackedOffer { first_page: 0, units }, &rank_sizes, 0, 3).unwrap();
+        PackedLayout::new(
+            PackedOffer {
+                first_page: 0,
+                units,
+            },
+            &rank_sizes,
+            0,
+            3,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn direct_capture_rejects_invalid_reservations_before_writing() {
+        let length_error = "direct slab capture has invalid stored length";
+        for (size, stored, error) in [
+            (0, 0, length_error),
+            (2, 3, length_error),
+            (3, 2, length_error),
+            (5, 5, "direct slab capture exceeded allocated slab capacity"),
+        ] {
+            let mut slab = [0u8; 4];
+            let capture = CaptureWindow::with_slabs(vec![slab.as_mut_ptr() as usize], vec![], 4);
+            let bytes = &b"abcde"[..size];
+            let mut unit = packet_unit(Kind::Page, 0, 0, bytes, 4096);
+            unit.stored_length = stored;
+            capture.push_slice(unit, bytes);
+            capture.push_slice(packet_unit(Kind::Page, 0, 1, b"a", 4096), b"a");
+            assert_eq!(capture.take_direct().unwrap().unwrap_err(), error);
+            assert_eq!(slab, [0; 4]);
+        }
+    }
+
+    #[test]
+    fn direct_capture_preserves_the_dense_prefix_across_rank_interleaving() {
+        const SLAB: usize = 64;
+        let mut slabs = [[0u8; SLAB]; 3];
+        let addrs = [2, 0, 1].map(|i| slabs[i].as_mut_ptr() as usize);
+        let capture = CaptureWindow::with_slabs(addrs.to_vec(), Vec::new(), SLAB);
+        // Rank 1 leads. The first three packets are all needed, but the first
+        // duplicate straddles a slab boundary and leaves a hole smaller than page 2.
+        let mut inputs = Vec::new();
+        for (page, rank, len, seed) in [
+            (0, 1, 25, 1),
+            (1, 1, 13, 2),
+            (0, 0, 19, 3),
+            (1, 0, 13, 2),
+            (2, 1, 28, 4),
+            (2, 0, 27, 5),
+            (3, 0, 15, 6),
+            (3, 1, 15, 6),
+        ] {
+            let bytes: Vec<u8> = (0..len).map(|i| i + seed).collect();
+            let unit = packet_unit(Kind::Page, page, rank, &bytes, 4096);
+            capture.push_slice(unit.clone(), &bytes);
+            inputs.push(CaptureSlot { unit, bytes });
+        }
+        let (dir, keep, _, _) = capture.take_direct().unwrap().unwrap();
+        inputs.sort_by_key(|s| (s.unit.logical_index, s.unit.stored_rank));
+        dedup_capture_slots(&mut inputs);
+        assert_eq!(keep, 2);
+        assert_eq!(dir.len(), inputs.len());
+        for ((unit, offset), expected) in dir.iter().zip(inputs) {
+            assert_eq!(unit, &expected.unit);
+            let mut bytes = vec![0; expected.bytes.len()];
+            crate::memory::read_from_slabs(&addrs[..keep], SLAB, *offset, &mut bytes);
+            assert_eq!(bytes, expected.bytes);
+        }
+        // The logical rank order must not force relocation of any of the 57
+        // live bytes preceding the first hole, even for the shared page.
+        let relocated: usize = dir[..3]
+            .iter()
+            .zip([38, 0, 25])
+            .filter(|((_, offset), original)| offset != original)
+            .map(|((unit, _), _)| unit.stored_length as usize)
+            .sum();
+        assert_eq!(relocated, 0, "relocated bytes before the first hole");
     }
 
     #[test]

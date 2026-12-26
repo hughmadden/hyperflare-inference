@@ -333,6 +333,7 @@ mod tests {
                     structured: false,
                     start: OutputStart::Content,
                     tools: tools.clone(),
+                    strip_tool_markup: false,
                 });
                 let mut output = Accumulator::new("minimax-eos".into());
                 for part in [&text[..split], &text[split..]] {
@@ -375,6 +376,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             });
             let pushed = parser.push(Input::Text(&invalid));
             assert!(
@@ -390,6 +392,7 @@ mod tests {
                 "type":"object","additionalProperties":false,"required":["n"],
                 "properties":{"n":{"type":"integer"}}
             }}})],
+            strip_tool_markup: false,
         });
         strict_parser
             .push(Input::Text(&format!(
@@ -409,6 +412,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             });
             parser
                 .push(Input::Text(&format!(
@@ -462,6 +466,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("minimax-plain-close".into());
             for part in [&text[..split], &text[split..]] {

@@ -69,6 +69,10 @@ pub const WINDOWS_IN_FLIGHT: usize = crate::shared::WINDOW_CREDITS as usize;
 /// are skipped and further `fetch` calls refused until one completes, so GPU
 /// pins and ticket ids held for the store stay bounded.
 pub const RECORDS_IN_FLIGHT: usize = 8;
+/// Maximum time an inbound restore may remain in flight before it is failed as
+/// a cache miss so the request can recompute from cold prefill instead of
+/// waiting indefinitely on a stalled NVMe device.
+pub const DEFAULT_RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Leave room in the sharded transport's backlog for stores and fetches.
 const MAINTENANCE_IN_FLIGHT: usize = crate::shard::BACKLOG / 2;
 /// Consecutive `pump_all` passes with free disk-queue space before a queued
@@ -142,6 +146,22 @@ pub enum TransportEvent {
     },
 }
 
+/// How far a transport has fenced a cancelled/timed-out fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchCancel {
+    /// The transport has no remaining job, GPU write, or staged I/O for this
+    /// fetch; the caller may release both GPU ticket resources and index pins.
+    Cancelled,
+    /// No future GPU write can reach the ticket's page ids or state slot, but
+    /// the transport may still be unwinding staged disk reads/buffers. The
+    /// caller may release GPU ticket resources and must keep disk index pins
+    /// quarantined until the transport's `Fetched` event settles them.
+    GpuFenced,
+    /// An upload or completion still references the ticket's GPU ids/slot; the
+    /// caller must keep those resources owned and retry cancellation later.
+    Pending,
+}
+
 /// Moves whole records between GPU ids and record files.
 pub trait DiskTransport {
     /// Stream a published GPU checkpoint into a new record file at `temporary`,
@@ -176,6 +196,15 @@ pub trait DiskTransport {
         plan: Vec<FetchSegment>,
         ticket: &InboundTicket,
     ) -> Result<()>;
+    /// Fence a fetch that timed out or was cancelled. Returns whether the
+    /// transport can still write the ticket's GPU page ids/state slot and
+    /// whether any staged I/O remains. Implementations must explicitly report
+    /// when it is safe to release ticket resources; the default keeps the hold
+    /// (`Pending`) so a wrapper that forgets to forward cancellation can never
+    /// recreate a late-DMA overwrite.
+    fn cancel_fetch(&mut self, _id: super::JobId) -> Result<FetchCancel> {
+        Ok(FetchCancel::Pending)
+    }
     /// Drop the row segment of a committed record.
     fn truncate(&mut self, id: super::JobId, path: PathBuf, length: u64) -> Result<()>;
     fn unlink(&mut self, id: super::JobId, path: PathBuf) -> Result<()>;
@@ -2169,6 +2198,17 @@ impl DiskTransport for Staged {
         )
     }
 
+    fn cancel_fetch(&mut self, id: super::JobId) -> Result<FetchCancel> {
+        if let Some(record) = self.host_inbound.get_mut(&id) {
+            if record.error.is_none() {
+                record.fail(invalid("host restore cancelled after deadline"));
+            }
+            self.pump_host_inbound(id);
+            return Ok(FetchCancel::Pending);
+        }
+        Ok(self.device.cancel_fetch(id))
+    }
+
     fn fetch(
         &mut self,
         id: super::JobId,
@@ -2422,6 +2462,12 @@ pub struct DiskStore {
     layout: Layout,
     outbound: HashMap<JobId, Outbound>,
     inbound: HashMap<JobId, Inbound>,
+    /// Timed-out inbounds whose transport still has an in-flight GPU upload;
+    /// their ticket resources stay owned until `cancel_fetch` reports fenced.
+    fencing: HashMap<JobId, Inbound>,
+    /// Disk index pins retained after a timed-out restore failed the GPU
+    /// request, until the transport's late completion settles its file reads.
+    quarantined_pins: HashMap<JobId, Vec<PrefixKey>>,
     /// Unlink and truncate jobs whose replies are awaited.
     maintenance: HashMap<JobId, Reclaim>,
     /// Count of in-flight maintenance jobs per prefix key for O(1) pending-reclaim lookups.
@@ -2434,6 +2480,7 @@ pub struct DiskStore {
     outbound_rate: Rate,
     inbound_rate: Rate,
     active_inbound_rate: Rate,
+    restore_timeout: Duration,
     announce: Option<Announce>,
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
@@ -2580,6 +2627,8 @@ impl DiskStore {
             layout,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
+            fencing: HashMap::new(),
+            quarantined_pins: HashMap::new(),
             maintenance: HashMap::new(),
             pending_reclaims: HashMap::new(),
             reclaim_epoch: 0,
@@ -2588,6 +2637,7 @@ impl DiskStore {
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             active_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            restore_timeout: DEFAULT_RESTORE_TIMEOUT,
             announce: None,
             spill: false,
             preserve_committed: false,
@@ -2603,6 +2653,94 @@ impl DiskStore {
             thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
             directory_lock,
         })
+    }
+
+    /// Bound the end-to-end time one inbound NVMe restore may stay in flight
+    /// before it fails cleanly and lets the request recompute from cold prefill.
+    pub fn set_restore_timeout(&mut self, timeout: Duration) {
+        self.restore_timeout = timeout;
+    }
+
+    pub(crate) fn restore_timeout_error() -> crate::Error {
+        crate::Error::caused_by(
+            "disk restore timed out",
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "NVMe restore exceeded its per-I/O deadline",
+            ),
+        )
+    }
+
+    /// Emit the timeout failure and either release or quarantine the disk
+    /// index pins. GPU ticket resources are released by the scheduler only
+    /// after an earlier `cancel_fetch` has fenced the transport.
+    fn finalize_timed_out(
+        &mut self,
+        id: JobId,
+        job: Inbound,
+        release_pins: bool,
+        events: &mut Vec<StoreEvent>,
+    ) {
+        if release_pins {
+            for key in &job.nodes {
+                let _ = self.index.unpin(key);
+            }
+        } else {
+            self.quarantined_pins.insert(id, job.nodes);
+        }
+        self.stats.fetch_failed += 1;
+        self.stats.progress += 1;
+        events.push(StoreEvent::Fetched {
+            key: job.key,
+            result: Err(Self::restore_timeout_error()),
+        });
+    }
+
+    /// Fail inbounds past their deadline only after fencing the transport.
+    /// While an upload is still in flight the inbound stays in `fencing` and
+    /// keeps its GPU ticket resources owned; once the transport reports no
+    /// future GPU writes, the request fails cleanly and any still-running disk
+    /// file reads retain quarantined index pins until their reply settles.
+    pub(crate) fn expire_timed_out_inbounds(&mut self, events: &mut Vec<StoreEvent>) {
+        let fencing_ids: Vec<JobId> = self.fencing.keys().copied().collect();
+        for id in fencing_ids {
+            match self.transport.cancel_fetch(id) {
+                Ok(FetchCancel::Pending) | Err(_) => {}
+                Ok(FetchCancel::Cancelled) => {
+                    let job = self.fencing.remove(&id).unwrap();
+                    self.finalize_timed_out(id, job, true, events);
+                }
+                Ok(FetchCancel::GpuFenced) => {
+                    let job = self.fencing.remove(&id).unwrap();
+                    self.finalize_timed_out(id, job, false, events);
+                }
+            }
+        }
+        if self.inbound.is_empty() || self.restore_timeout.is_zero() {
+            return;
+        }
+        let timed_out: Vec<JobId> = self
+            .inbound
+            .iter()
+            .filter(|(_, job)| job.started.elapsed() >= self.restore_timeout)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in timed_out {
+            let Some(job) = self.inbound.remove(&id) else {
+                continue;
+            };
+            match self.transport.cancel_fetch(id) {
+                Ok(FetchCancel::Pending) | Err(_) => {
+                    self.fencing.insert(id, job);
+                }
+                Ok(FetchCancel::Cancelled) => {
+                    self.finalize_timed_out(id, job, true, events);
+                }
+                Ok(FetchCancel::GpuFenced) => {
+                    self.finalize_timed_out(id, job, false, events);
+                }
+            }
+        }
     }
 
     /// Announce this store's records through `announcer` and serve them as
@@ -4312,6 +4450,20 @@ impl DiskStore {
                 excluded_wait,
             } => {
                 let Some(job) = self.inbound.remove(&id) else {
+                    if let Some(job) = self.fencing.remove(&id) {
+                        // The natural completion finished after the deadline but
+                        // before cancellation could emit; its upload is complete,
+                        // so release GPU and index resources with the timeout error.
+                        self.finalize_timed_out(id, job, true, events);
+                    } else if let Some(keys) = self.quarantined_pins.remove(&id) {
+                        // A previously timed-out job's staged I/O finally settled;
+                        // release the retained disk index pins without emitting a
+                        // duplicate failure event.
+                        for key in &keys {
+                            let _ = self.index.unpin(key);
+                        }
+                        self.stats.progress += 1;
+                    }
                     return;
                 };
                 for key in &job.nodes {
@@ -4541,11 +4693,11 @@ impl HostStore for DiskStore {
     }
 
     fn can_fetch(&self, _hit: &HostHit) -> bool {
-        self.inbound.len() < RECORDS_IN_FLIGHT
+        self.inbound.len() + self.fencing.len() < RECORDS_IN_FLIGHT
     }
 
     fn inbound_in_flight(&self) -> usize {
-        self.inbound.len()
+        self.inbound.len() + self.fencing.len()
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -4554,7 +4706,7 @@ impl HostStore for DiskStore {
                 "inbound ticket names a different key than the host hit",
             ));
         }
-        if self.inbound.len() >= RECORDS_IN_FLIGHT {
+        if self.inbound.len() + self.fencing.len() >= RECORDS_IN_FLIGHT {
             return Err(invalid(format!(
                 "disk store already has {RECORDS_IN_FLIGHT} inbound records in flight"
             )));
@@ -4587,7 +4739,13 @@ impl HostStore for DiskStore {
         let rode_preexisting = self
             .inbound
             .values()
-            .any(|active| active.read_nodes.iter().any(|node| read_nodes.contains(node)));
+            .chain(self.fencing.values())
+            .any(|active| {
+                active
+                    .read_nodes
+                    .iter()
+                    .any(|node| read_nodes.contains(node))
+            });
         let id = self.next_job();
         let started = Instant::now();
         if let Err(error) = self.transport.fetch(id, plan, &ticket) {
@@ -4628,6 +4786,7 @@ impl HostStore for DiskStore {
         for event in completed {
             self.apply(event, events);
         }
+        self.expire_timed_out_inbounds(events);
         self.flush_announcements();
         self.thin_rows();
         self.maintain();
@@ -4649,7 +4808,7 @@ impl HostStore for DiskStore {
             slots_total: pool.map_or(0, SlabPool::slot_count),
             intake_slots: pool.map_or(0, |pool| pool.intake_slots()),
             outbound_in_flight: self.outbound.len(),
-            inbound_in_flight: self.inbound.len(),
+            inbound_in_flight: self.inbound.len() + self.fencing.len(),
             disk_records: self.committed_records,
             disk_bytes: self.committed_bytes,
             disk_reserved_records: self.reserved_records,
@@ -4876,6 +5035,10 @@ mod tests {
     }
 
     impl DiskTransport for Recorder {
+        fn cancel_fetch(&mut self, _: JobId) -> Result<FetchCancel> {
+            // The recorder never starts real I/O, so cancellation is immediately fenced.
+            Ok(FetchCancel::Cancelled)
+        }
         fn store_empty(&mut self, id: JobId, header: Header, _: PathBuf, _: PathBuf) -> Result<()> {
             self.0.borrow_mut().calls.push(Call::Empty { id, header });
             Ok(())

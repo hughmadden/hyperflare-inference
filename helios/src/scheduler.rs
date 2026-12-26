@@ -366,6 +366,8 @@ pub struct LiveRequest {
     prefix: Option<CheckpointId>,
     prefix_tokens: u64,
     admission_reused_tokens: u64,
+    /// Original GPU checkpoint lookup length at admission, excluding any inbound host restore.
+    gpu_lookup_tokens: u64,
     inbound_reused_tokens: u64,
     message_boundaries: Vec<usize>,
     checkpoints: CheckpointAccounting,
@@ -498,6 +500,9 @@ impl LiveRequest {
     }
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
+    }
+    pub fn gpu_lookup_tokens(&self) -> u64 {
+        self.gpu_lookup_tokens
     }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
@@ -861,6 +866,15 @@ impl Slot {
 /// A validated request with its prefix history and GPU cache lookup, before any
 /// reservation. The worker consults the host store between `plan_admission` and
 /// `admit_planned`.
+/// Active in-flight request currently prefilling a shared prefix boundary that
+/// a newly arriving follower can wait for and attach to zero-copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixLeader {
+    pub handle: RequestHandle,
+    pub matched_tokens: u64,
+    pub key: PrefixKey,
+}
+
 #[derive(Clone)]
 pub struct AdmissionPlan {
     history: PrefixHistory,
@@ -3737,6 +3751,175 @@ impl RequestScheduler {
         Ok(())
     }
 
+    fn is_leader_phase(phase: RequestPhase) -> bool {
+        matches!(
+            phase,
+            RequestPhase::Inbound
+                | RequestPhase::Initialize
+                | RequestPhase::Vision
+                | RequestPhase::Restore
+                | RequestPhase::Prefill
+                | RequestPhase::Snapshot
+        )
+    }
+
+    fn leader_base_eligible(req: &LiveRequest) -> bool {
+        Self::is_leader_phase(req.phase)
+            && !req.prompt_logprobs
+            && req.conditioned_windows.len() <= 1
+    }
+
+    fn snapshot_boundary_capture(req: &LiveRequest) -> Option<BoundaryCapture> {
+        req.boundary_capture.filter(|capture| {
+            matches!(capture.kind, BoundaryKind::Prompt | BoundaryKind::Message)
+        })
+    }
+
+    fn leader_eligible(req: &LiveRequest) -> bool {
+        if !Self::leader_base_eligible(req) {
+            return false;
+        }
+        if req.phase == RequestPhase::Snapshot {
+            return Self::snapshot_boundary_capture(req).is_some();
+        }
+        true
+    }
+
+    fn leader_plans_depth(&self, req: &LiveRequest, depth: u64) -> bool {
+        if !Self::leader_base_eligible(req) {
+            return false;
+        }
+        if req.phase == RequestPhase::Snapshot {
+            let Some(capture) = Self::snapshot_boundary_capture(req) else {
+                return false;
+            };
+            if capture.consumed_tokens == depth {
+                return true;
+            }
+            if capture.consumed_tokens < depth
+                && matches!(capture.resume, RequestPhase::Prefill | RequestPhase::Vision)
+            {
+                return self
+                    .planned_checkpoint_cuts(req)
+                    .iter()
+                    .any(|&endpoint| endpoint == depth);
+            }
+            return false;
+        }
+        if req.consumed_tokens >= depth {
+            return false;
+        }
+        if req
+            .checkpoint_capture
+            .is_some_and(|capture| capture.endpoint == depth)
+        {
+            return true;
+        }
+        self.planned_checkpoint_cuts(req)
+            .iter()
+            .any(|&endpoint| endpoint == depth)
+    }
+
+    /// Cheap O(slots) gate: true when at least one active request is in a prefill,
+    /// vision, or boundary-snapshot phase that could publish a shared prefix checkpoint.
+    pub(crate) fn has_inflight_prefill_leader(&self) -> bool {
+        self.limits.snapshots > 0
+            && self
+                .slots
+                .iter()
+                .any(|slot| slot.request.as_ref().is_some_and(Self::leader_eligible))
+    }
+
+    /// Finds an active in-flight prefill leader that is actually planned or armed
+    /// to publish a shared prefix checkpoint strictly deeper than
+    /// `plan.resident_tokens()` by at least one full KV page.
+    pub(crate) fn inflight_prefix_leader(&self, plan: &AdmissionPlan) -> Option<PrefixLeader> {
+        if self.limits.snapshots == 0 {
+            return None;
+        }
+        let min_gain = self.capabilities.page_tokens as u64;
+        let resident = plan.resident_tokens();
+        let plan_tokens = plan.history().token_count();
+        let mut best: Option<PrefixLeader> = None;
+        for slot in &self.slots {
+            let Some(req) = &slot.request else {
+                continue;
+            };
+            if !Self::leader_eligible(req) || req.core_parameters != plan.core_parameters {
+                continue;
+            }
+            let limit = (req.prompt_tokens as u64).min(plan_tokens);
+            if limit.saturating_sub(resident) < min_gain
+                || best.is_some_and(|current| limit <= current.matched_tokens)
+            {
+                continue;
+            }
+            let matching = |depth: u64, best: Option<PrefixLeader>| {
+                if depth > limit
+                    || depth.saturating_sub(resident) < min_gain
+                    || best.is_some_and(|current| depth <= current.matched_tokens)
+                {
+                    return None;
+                }
+                let key = plan.history().key_at(depth)?;
+                (req.history.key_at(depth) == Some(key)).then_some(PrefixLeader {
+                    handle: req.handle,
+                    matched_tokens: depth,
+                    key,
+                })
+            };
+            let (armed, cursor, continues) = if let (RequestPhase::Snapshot, Some(capture)) =
+                (req.phase, req.boundary_capture)
+            {
+                (
+                    Some(capture.consumed_tokens),
+                    capture.consumed_tokens,
+                    matches!(capture.resume, RequestPhase::Prefill | RequestPhase::Vision),
+                )
+            } else {
+                (
+                    req.checkpoint_capture
+                        .map(|c| c.endpoint)
+                        .filter(|&d| d > req.consumed_tokens),
+                    req.consumed_tokens,
+                    true,
+                )
+            };
+            if let Some(found) = armed.and_then(|depth| matching(depth, best)) {
+                best = Some(found);
+            }
+            if continues
+                && cursor < limit
+                && best.is_none_or(|current| current.matched_tokens < limit)
+            {
+                if let Some(found) = self
+                    .planned_checkpoint_cuts(req)
+                    .into_iter()
+                    .rev()
+                    .take_while(|&depth| depth > cursor)
+                    .filter(|&depth| Some(depth) != armed)
+                    .find_map(|depth| matching(depth, best))
+                {
+                    best = Some(found);
+                }
+            }
+        }
+        best
+    }
+
+    /// True while `leader.handle` is still actively prefilling, encoding vision, or
+    /// capturing the boundary snapshot toward `leader.matched_tokens` and the GPU
+    /// prefix cache does not yet hold a ready checkpoint for `leader.key`.
+    pub(crate) fn is_prefix_leader_active(&self, leader: PrefixLeader) -> bool {
+        let Ok(req) = self.request(leader.handle) else {
+            return false;
+        };
+        if self.cache.ready_by_prefix(&leader.key).is_some() {
+            return false;
+        }
+        self.leader_plans_depth(req, leader.matched_tokens)
+    }
+
     fn free_slot(&self) -> Result<usize> {
         self.slots
             .iter()
@@ -3990,6 +4173,7 @@ impl RequestScheduler {
             prefix,
             prefix_tokens: consumed,
             admission_reused_tokens: consumed,
+            gpu_lookup_tokens: lookup.consumed_tokens,
             inbound_reused_tokens: consumed - lookup.consumed_tokens,
             message_boundaries,
             checkpoints,
@@ -5414,6 +5598,7 @@ impl RequestScheduler {
                                     > lane.tokens as i64))))
                 || record.generated_tokens > request.max_new_tokens as i64
                 || (record.status == 1
+                    && request.error_code.is_none()
                     && !matches!(kind, GraphKind::Speculative)
                     && record.consumed_tokens as u64 != lane.start_position + lane.tokens as u64)
                 || (record.status == 1
@@ -5431,7 +5616,8 @@ impl RequestScheduler {
                         request.phase,
                         RequestPhase::Finishing | RequestPhase::Snapshot
                     ))
-                || (record.generated_tokens > request.generated_tokens as i64
+                || (request.error_code.is_none()
+                    && record.generated_tokens > request.generated_tokens as i64
                     && u32::try_from(record.token_id).is_err())
             {
                 return Err(
@@ -6301,6 +6487,9 @@ mod boundary_tests;
 mod checkpoint_lifecycle_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod campaign_t001;
 
 #[cfg(test)]
 mod policy_tests;

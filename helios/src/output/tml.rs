@@ -900,6 +900,7 @@ mod tests {
                 structured: false,
                 start,
                 tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             },
             test_controls(),
         )

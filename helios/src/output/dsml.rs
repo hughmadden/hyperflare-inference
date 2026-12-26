@@ -13,7 +13,10 @@ use super::{
 use crate::Result;
 use deepseek_recipe::stream::{
     ParsingOptions, ThinkingInitialStage,
-    output_parser::{ArgumentsLabel, ChunkKind, OutputAction, OutputActionSegment, OutputParser},
+    output_parser::{
+        ArgumentsLabel, ChunkKind, InvalidTokenKind, OutputAction, OutputActionSegment,
+        OutputParser,
+    },
 };
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::Value;
@@ -95,19 +98,68 @@ pub struct DsmlOutput<const SPACED: bool> {
     calls: usize,
     structured: bool,
     verbatim: bool,
+    strip_tool_markup: bool,
     special_tokens: Vec<(u32, String)>,
     last_token: Option<u32>,
 }
 
 impl<const SPACED: bool> DsmlOutput<SPACED> {
-    fn apply(&mut self, actions: Vec<OutputActionSegment>, events: &mut Vec<Event>) -> Result<()> {
-        let mut consumed = 0;
-        for segment in actions {
-            let end = consumed + segment.byte_len;
-            let source = self
-                .pending
-                .get(consumed..end)
+    fn fresh_content_parser(&self) -> OutputParser {
+        OutputParser::new(ParsingOptions {
+            parse_tool_calls: true,
+            starts_in_tool_calls: false,
+            parse_json_output: false,
+            // Content resumes after a stripped tool block; initial content mode
+            // would strip the leading newlines that separate surviving prose.
+            thinking_initial_stage: Some(ThinkingInitialStage::ContentContinuation),
+            ..ParsingOptions::default()
+        })
+    }
+
+    fn apply(
+        &mut self,
+        parser: &mut OutputParser,
+        pending: &str,
+        start: usize,
+        actions: Vec<OutputActionSegment>,
+        kind: ChunkKind,
+        events: &mut Vec<Event>,
+    ) -> Result<usize> {
+        let mut pos = start;
+        let mut index = 0usize;
+        while index < actions.len() {
+            let segment = &actions[index];
+            let end = pos
+                .checked_add(segment.byte_len)
                 .ok_or("DeepSeek parser returned an invalid source span")?;
+            let source = pending
+                .get(pos..end)
+                .ok_or("DeepSeek parser returned an invalid source span")?;
+            // The pinned parser enters Finished after the first tool-call block.
+            // Under strip_tool_markup, content after that block may contain prose
+            // and another DSML block, so resume content parsing with a fresh parser
+            // rather than publishing all ContentAfterFinished bytes verbatim.
+            if self.strip_tool_markup
+                && matches!(
+                    segment.action,
+                    OutputAction::SkipInvalid {
+                        kind: InvalidTokenKind::ContentAfterFinished,
+                    }
+                )
+            {
+                let rest_end = pos
+                    + actions[index..]
+                        .iter()
+                        .map(|segment| segment.byte_len)
+                        .sum::<usize>();
+                let rest = pending
+                    .get(pos..rest_end)
+                    .ok_or("DeepSeek parser returned an invalid source span")?;
+                *parser = self.fresh_content_parser();
+                self.last_action = OutputAction::Skip;
+                let nested = parser.feed(rest, kind);
+                return self.apply(parser, pending, pos, nested, kind, events);
+            }
             // The upstream parser skips leading newlines; other non-reasoning actions end reasoning.
             if self.reasoning_open
                 && segment.action != OutputAction::Reasoning
@@ -121,9 +173,11 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                 OutputAction::Content => {
                     if !source.is_empty() {
                         self.spans
-                            .push(Some(self.consumed + consumed..self.consumed + end));
+                            .push(Some(self.consumed + pos..self.consumed + end));
                         events.push(Event::Content(source.to_owned()));
-                        self.verbatim = self.structured && !source.trim().is_empty();
+                        self.verbatim = self.structured
+                            && !self.strip_tool_markup
+                            && !source.trim().is_empty();
                     }
                 }
                 OutputAction::Reasoning => {
@@ -153,11 +207,13 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                     if call.name.is_empty() {
                         return Err("tool function name is empty".into());
                     }
-                    events.push(Event::ToolBegin {
-                        index: self.calls,
-                        name: call.name.clone(),
-                        id: None,
-                    });
+                    if !self.strip_tool_markup {
+                        events.push(Event::ToolBegin {
+                            index: self.calls,
+                            name: call.name.clone(),
+                            id: None,
+                        });
+                    }
                 }
                 OutputAction::LabelToolCallArguments(label) if !repeated => {
                     let call = self
@@ -216,7 +272,9 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         }
                         call.arguments.push_str(source);
                     }
-                    call.publish(self.calls, events)?;
+                    if !self.strip_tool_markup {
+                        call.publish(self.calls, events)?;
+                    }
                 }
                 OutputAction::ToolCallArgumentsEnd { closing_text } if !repeated => {
                     let mut call = self
@@ -226,8 +284,10 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                     call.close_literal();
                     call.arguments.push_str(closing_text);
                     validate_arguments(&call.arguments)?;
-                    call.publish(self.calls, events)?;
-                    events.push(Event::ToolEnd { index: self.calls });
+                    if !self.strip_tool_markup {
+                        call.publish(self.calls, events)?;
+                        events.push(Event::ToolEnd { index: self.calls });
+                    }
                     self.calls += 1;
                 }
                 OutputAction::Label(label) if !repeated => {
@@ -236,31 +296,26 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                 }
                 OutputAction::ToSpace => {
                     self.spans
-                        .push(Some(self.consumed + consumed..self.consumed + end));
+                        .push(Some(self.consumed + pos..self.consumed + end));
                     events.push(Event::Content(" ".into()));
+                }
+                OutputAction::SkipInvalid {
+                    kind: InvalidTokenKind::ContentAfterFinished,
+                } if self.strip_tool_markup => {
+                    // Handled above by resuming a fresh content parser.
                 }
                 _ => {}
             }
             if let Some(call) = &self.call {
                 call.check_size()?;
             }
-            consumed = end;
+            pos = end;
+            index += 1;
             if self.verbatim {
                 break;
             }
         }
-        self.pending.drain(..consumed);
-        self.consumed += consumed;
-        if self.verbatim && !self.pending.is_empty() {
-            self.spans
-                .push(Some(self.consumed..self.consumed + self.pending.len()));
-            self.consumed += self.pending.len();
-            events.push(Event::Content(std::mem::take(&mut self.pending)));
-        }
-        if self.pending.len() > BUFFER_LIMIT {
-            return Err("DeepSeek parser exceeds the 1 MiB buffer bound".into());
-        }
-        Ok(())
+        Ok(pos)
     }
 
     pub fn reasoning_open(&self) -> bool {
@@ -297,9 +352,31 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
     }
 
     fn feed(&mut self, text: &str, kind: ChunkKind, events: &mut Vec<Event>) -> Result<()> {
-        self.pending.push_str(text);
-        let actions = self.machine.as_mut().unwrap().feed(text, kind);
-        self.apply(actions, events)
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.push_str(text);
+        let mut parser = self
+            .machine
+            .take()
+            .ok_or("output presentation is finished")?;
+        let actions = parser.feed(text, kind);
+        let consumed = self.apply(&mut parser, &pending, 0, actions, kind, events)?;
+        self.machine = Some(parser);
+        if self.verbatim && consumed < pending.len() {
+            let remainder = pending.split_off(consumed);
+            self.spans.push(Some(
+                self.consumed + consumed..self.consumed + consumed + remainder.len(),
+            ));
+            self.consumed += consumed + remainder.len();
+            events.push(Event::Content(remainder));
+            self.pending.clear();
+        } else {
+            self.pending = pending.split_off(consumed);
+            self.consumed += consumed;
+        }
+        if self.pending.len() > BUFFER_LIMIT {
+            return Err("DeepSeek parser exceeds the 1 MiB buffer bound".into());
+        }
+        Ok(())
     }
 }
 
@@ -312,7 +389,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             reasoning_open: config.start == OutputStart::Reasoning,
             spans: vec![],
             machine: Some(OutputParser::new(ParsingOptions {
-                parse_tool_calls: !config.tools.is_empty(),
+                parse_tool_calls: !config.tools.is_empty() || config.strip_tool_markup,
                 starts_in_tool_calls: config.start == OutputStart::ToolBody,
                 // Helios grammars also support scalar JSON and non-JSON languages.
                 parse_json_output: false,
@@ -330,6 +407,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             calls: 0,
             structured: config.structured,
             verbatim: false,
+            strip_tool_markup: config.strip_tool_markup,
             special_tokens: Vec::new(),
             last_token: None,
         }
@@ -413,10 +491,23 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
         }
         let mut events = Vec::new();
         if !self.verbatim {
-            self.apply(machine.finish(), &mut events)?;
+            let mut pending = std::mem::take(&mut self.pending);
+            let kind = if self.special_tokens.is_empty() {
+                ChunkKind::Text
+            } else {
+                ChunkKind::PlainTokens
+            };
+            let actions = machine.finish();
+            let mut parser = self.fresh_content_parser();
+            let consumed = self.apply(&mut parser, &pending, 0, actions, kind, &mut events)?;
+            self.consumed += consumed;
+            self.pending = pending.split_off(consumed.min(pending.len()));
         }
         if self.call.take().is_some() && cause == Termination::Eos {
             return Err("incomplete DeepSeek tool call at end of response".into());
+        }
+        if self.reasoning_open && cause == Termination::Eos {
+            return Err("incomplete DeepSeek reasoning at end of response".into());
         }
         Ok(events)
     }
@@ -469,6 +560,7 @@ mod deepseek41_syntax_tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![json!({"type":"function", "function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             output
@@ -513,6 +605,7 @@ mod deepseek4_syntax_tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![json!({"type":"function", "function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             output
@@ -557,6 +650,7 @@ mod reasoning_close_tests {
             structured: false,
             start: OutputStart::Reasoning,
             tools: vec![],
+            strip_tool_markup: false,
         })
         .with_special_tokens(vec![(128821, "<think>".to_owned()), close.clone()]);
         let mut output = Accumulator::new("close".into());
@@ -644,6 +738,7 @@ mod prefixed_tool_tests {
                 structured: true,
                 start: OutputStart::ToolBody,
                 tools: vec![json!({"type":"function", "function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             output
@@ -717,6 +812,7 @@ mod retained_literal_tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![json!({"type":"function", "function":{"name":"run"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             for piece in feed {
@@ -786,6 +882,7 @@ mod streaming_tests {
             structured: false,
             start: OutputStart::Reasoning,
             tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+            strip_tool_markup: false,
         }
     }
 
@@ -1016,6 +1113,7 @@ mod rejection_tests {
             structured: false,
             start: OutputStart::Content,
             tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+            strip_tool_markup: false,
         })
     }
 
@@ -1039,6 +1137,7 @@ mod rejection_tests {
             structured: false,
             start: OutputStart::Content,
             tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+            strip_tool_markup: false,
         });
         let mut output = crate::server::output::Accumulator::new("item30".into());
         output.apply(parser.push(Input::Text(text)).unwrap()).unwrap();

@@ -22,7 +22,8 @@ use std::{
 use crate::{Error, InboundTicket, JobId, Layout, PageId, Result, StateSlotId};
 
 use super::{
-    Buffers, FetchSegment, Owner, Resources, TransportEvent, WINDOWS_IN_FLIGHT, WindowPlan,
+    Buffers, FetchCancel, FetchSegment, Owner, Resources, TransportEvent, WINDOWS_IN_FLIGHT,
+    WindowPlan,
     copier::{self, Direction},
     disk::{self, Operation},
     invalid, is_packed_content_error, lock, packed_window_range, plan_windows,
@@ -346,6 +347,26 @@ impl DeviceCoalescer {
 
     pub(super) fn contains(&self, id: JobId) -> bool {
         self.device_inbound.contains_key(&id)
+    }
+
+    /// Mark a timed-out fetch cancelled before checking whether any upload is
+    /// already in flight. Setting `error` prevents `submit_pending_uploads`
+    /// from issuing any more GPU writes for this record. Only an upload that
+    /// was already submitted can still write the ticket's GPU ids and slot.
+    pub(super) fn cancel_fetch(&mut self, id: JobId) -> FetchCancel {
+        let Some(record) = self.device_inbound.get_mut(&id) else {
+            return FetchCancel::Cancelled;
+        };
+        let upload_busy = record
+            .active
+            .iter()
+            .any(|active| active.upload_submitted && !active.upload_done);
+        record.fail(invalid("host restore cancelled after deadline"));
+        if upload_busy {
+            FetchCancel::Pending
+        } else {
+            FetchCancel::GpuFenced
+        }
     }
 
     pub(super) fn in_flight(&self) -> usize {

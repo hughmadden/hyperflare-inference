@@ -50,6 +50,36 @@ pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
 pub use models::{ModelAlias, parse_model_alias, validate_model_aliases_against_declarations};
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
+
+/// An implicit reasoning-end marker that the prepared output parser recognizes
+/// under the request's active tool configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReasoningEndMarker {
+    pub(crate) text: String,
+    pub(crate) kind: ReasoningEndMarkerKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReasoningEndMarkerKind {
+    /// A tagged tool opener that ends reasoning only when the selected dialect
+    /// recognizes it as starting a call.
+    TaggedTool(crate::model::contract::ToolParserKind),
+    /// A segmented DSML opener (`<` followed by the DSML special token). A
+    /// configured control token must cover the special-token segment. When the
+    /// output parser has no control tokens it matches by spelling only
+    /// (`text_only`); `control_token: None` with `text_only: false` follows
+    /// `PlainTokens` semantics and never matches an ordinary spelling.
+    Dsml {
+        control_token: Option<u32>,
+        text_only: bool,
+    },
+}
+
+impl ReasoningEndMarker {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+}
 pub use crate::execution::{
     CacheEvictionReport, CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot,
     SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome, WorkerState,

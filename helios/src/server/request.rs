@@ -116,6 +116,87 @@ impl PreparedInference {
     }
 }
 
+/// Whether the prepared output parser matches an explicit reasoning close
+/// marker by its ordinary text spelling when no close control token is set.
+/// DeepSeek's DSML output parser receives PlainTokens whenever control tokens
+/// exist, where its special-token thinking-end segment never matches text.
+fn reasoning_close_spelling(output: &crate::output::OutputConfig) -> bool {
+    use crate::model::contract::ToolParserKind;
+    let dsml = output
+        .syntax
+        .tools
+        .as_ref()
+        .is_some_and(|tools| tools.kind == ToolParserKind::Dsml);
+    !dsml || output.control_tokens.is_empty()
+}
+
+/// Derive implicit reasoning-end markers from the prepared output parser so
+/// client stop scoping agrees with tool activation and token identity.
+fn implicit_reasoning_end_markers(
+    output: &crate::output::OutputConfig,
+) -> Vec<super::ReasoningEndMarker> {
+    use crate::model::contract::ToolParserKind;
+    let Some(reasoning) = output.syntax.reasoning.as_ref() else {
+        return Vec::new();
+    };
+    let Some(tools) = output.syntax.tools.as_ref() else {
+        return Vec::new();
+    };
+    match tools.kind {
+        ToolParserKind::Dsml => {
+            if output.content.tools.is_empty() && !output.content.strip_tool_markup {
+                return Vec::new();
+            }
+            // The pinned parser enters tool calls at plain `<` plus the DSML
+            // special-token segment, regardless of the configured calls spelling.
+            let special = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+            let text = format!("<{special}");
+            let text_only = output.control_tokens.is_empty();
+            let control_token = output
+                .control_tokens
+                .iter()
+                .find(|(_, marker)| marker == special)
+                .map(|(id, _)| *id);
+            if !text_only && control_token.is_none() {
+                // Nonempty control tokens select PlainTokens chunks, where an
+                // ordinary spelling cannot match the special-token segment.
+                return Vec::new();
+            }
+            vec![super::ReasoningEndMarker {
+                text,
+                kind: super::ReasoningEndMarkerKind::Dsml {
+                    control_token,
+                    text_only,
+                },
+            }]
+        }
+        kind => {
+            if output.content.tools.is_empty() {
+                return Vec::new();
+            }
+            let tool_open = match kind {
+                ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => "<tool_call>",
+                ToolParserKind::GemmaCall => "<|tool_call>",
+                ToolParserKind::TaggedJson => tools.open.as_str(),
+                ToolParserKind::MiniMaxXml => "]<]minimax[>[<tool_call>",
+                _ => return Vec::new(),
+            };
+            if tool_open.is_empty()
+                || !reasoning
+                    .terminal_markers
+                    .iter()
+                    .any(|marker| marker == tool_open)
+            {
+                return Vec::new();
+            }
+            vec![super::ReasoningEndMarker {
+                text: tool_open.to_owned(),
+                kind: super::ReasoningEndMarkerKind::TaggedTool(kind),
+            }]
+        }
+    }
+}
+
 pub(super) fn prepare_inference(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
@@ -368,6 +449,15 @@ fn prepare_inference_inner(
         opts.cache_salt.as_deref().map(str::as_bytes),
     )?;
     let no_images = images.is_empty();
+    let output_options;
+    let output_options = if request.tool_choice == ToolChoice::None {
+        let mut map = options.clone();
+        map.insert("tools".into(), Value::Array(Vec::new()));
+        output_options = map;
+        &output_options
+    } else {
+        &options
+    };
     let output = if raw.is_some() {
         None
     } else {
@@ -376,13 +466,19 @@ fn prepare_inference_inner(
             frontend,
             &rendered,
             &normalized,
-            &options,
+            output_options,
             structured,
             compiler.delimiters(),
         )?)
     };
     let prompt_closed_reasoning = output.as_ref().is_some_and(|(_, closed)| *closed);
     let mut output = output.map(|(output, _)| output);
+    if request.tool_choice == ToolChoice::None
+        && !request.tools.is_empty()
+        && let Some(output) = output.as_mut()
+    {
+        output.content.strip_tool_markup = true;
+    }
     let tool_syntax = config
         .contract
         .frontend
@@ -458,6 +554,16 @@ fn prepare_inference_inner(
                     })
             })
         });
+    let envelope = output
+        .as_ref()
+        .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let dsml_token = output.as_ref().and_then(|o| {
+        let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+        o.control_tokens
+            .iter()
+            .find(|(_, m)| m == dsml_name)
+            .cloned()
+    });
     let require_call = matches!(
         request.tool_choice,
         ToolChoice::Required
@@ -483,8 +589,29 @@ fn prepare_inference_inner(
                 output.as_ref().map(|out| out.content.start),
             )
         });
-    let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
+    let requires_dsml_choice_grammar = frontend.prompt_encoder().renders_tool_choice()
+        && require_call
+        && raw.is_none()
+        && !continuation
+        && !request.tools.is_empty()
+        && envelope.as_ref().is_some_and(|e| !e.tool_body_start)
+        && tool_syntax
+            .as_ref()
+            .is_some_and(|(kind, _, _)| *kind == crate::model::contract::ToolParserKind::Dsml)
+        && dsml_token.is_some()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !matches!(opts.constraint, Some(Constraint::Lark(_)))
+        && request
+            .tools
+            .iter()
+            .filter(|tool| selected_tool(tool))
+            .all(|tool| crate::grammar::strict::valid_wire_ident(&tool.native_name()));
+    let active_tools: Vec<crate::grammar::strict::StrictToolSpec> = if has_active_strict_tool
+        || has_compilable_custom_grammar
+        || constrain_choice
+        || requires_dsml_choice_grammar
+    {
             request
                 .tools
                 .iter()
@@ -509,22 +636,12 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
-    let envelope = output
-        .as_ref()
-        .and_then(crate::output::OutputPipeline::grammar_envelope);
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
             Constraint::JsonObject => AnswerConstraint::JsonObject,
             Constraint::Json(schema) => AnswerConstraint::Json(schema),
             Constraint::Lark(source) => AnswerConstraint::Lark(source),
-        });
-        let dsml_token = output.as_ref().and_then(|o| {
-            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
-            o.control_tokens
-                .iter()
-                .find(|(_, m)| m == dsml_name)
-                .cloned()
         });
         let plan = ToolGrammarPlan {
             tools: active_tools,
@@ -744,6 +861,10 @@ fn prepare_inference_inner(
     } else {
         !(raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options))
     };
+    let reasoning_end_markers = output
+        .as_ref()
+        .map(implicit_reasoning_end_markers)
+        .unwrap_or_default();
     let sampling_clamps = if no_output {
         SamplingClamps::default()
     } else {
@@ -782,6 +903,15 @@ fn prepare_inference_inner(
             stop_sequences,
             stop_strings,
             grammar,
+            reasoning_start: Some(
+                output
+                    .as_ref()
+                    .is_some_and(|out| out.content.start == crate::output::tagged::OutputStart::Reasoning),
+            ),
+            reasoning_end_markers,
+            reasoning_close_spelling: output
+                .as_ref()
+                .is_none_or(reasoning_close_spelling),
             tml_guard,
             ignore_eos,
             cache_salt: opts.cache_salt.clone(),
@@ -1038,8 +1168,7 @@ pub(super) fn template_inputs<'a>(
         )?;
     }
     let tool_choice = match request.tool_choice {
-        ToolChoice::Auto | ToolChoice::Allowed { .. } => None,
-        ToolChoice::None => Some("none"),
+        ToolChoice::Auto | ToolChoice::Allowed { .. } | ToolChoice::None => None,
         ToolChoice::Required => Some("required"),
         ToolChoice::Named(_) => Some("auto"),
     };
@@ -1064,9 +1193,7 @@ pub(super) fn template_inputs<'a>(
     }
     frontend.check_reasoning_effort(&options)?;
 
-    if request.tool_choice == ToolChoice::None {
-        options.insert("tools".into(), Value::Array(vec![]));
-    } else if !request.tools.is_empty() {
+    if !request.tools.is_empty() {
         let native_defer = encoder.renders_deferred_tool_flag();
         options.insert(
             "tools".into(),
@@ -2544,6 +2671,9 @@ mod tests {
                 stop_sequences: Vec::new(),
                 stop_strings: Vec::new(),
                 grammar: None,
+                reasoning_start: None,
+                reasoning_end_markers: Vec::new(),
+                reasoning_close_spelling: true,
                 tml_guard: None,
                 ignore_eos: false,
                 cache_salt: None,

@@ -1620,6 +1620,7 @@ pub(crate) mod tests {
                         start,
                         structured: true,
                         tools,
+                        strip_tool_markup: false,
                     },
                 };
                 let envelope = OutputPipeline::grammar_envelope(&config).unwrap();

@@ -47,6 +47,15 @@ pub struct Prompt {
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
+    /// Whether generation starts in the reasoning channel. `None` assumes direct
+    /// prompts start in reasoning when the frontend declares a reasoning contract.
+    pub reasoning_start: Option<bool>,
+    /// Implicit reasoning-end markers recognized under the request's active tool
+    /// configuration and token identity rules.
+    pub(crate) reasoning_end_markers: Vec<crate::server::ReasoningEndMarker>,
+    /// Whether an explicit reasoning close marker may match its ordinary text
+    /// spelling when no close control token is configured.
+    pub(crate) reasoning_close_spelling: bool,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
@@ -693,6 +702,7 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
+    coalesce_wait: PrefixCoalesceWait,
     /// Single-step vocabulary bitmask requested by `prompt.tml_guard` after a
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
@@ -715,13 +725,18 @@ enum AdmissionBlock {
     GroupLeader(u64),
     /// Waiting on an asynchronous two-tier VMM KV migration ticket; wakes when the copy event completes.
     KvMigration,
+    /// Waiting briefly for outbound host-cache transfers to release pinned GPU
+    /// checkpoints before admitting a VRAM-fitting request.
+    OutboundPins,
 }
 
 impl AdmissionBlock {
     fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
+            Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration | Self::OutboundPins => {
+                true
+            }
         }
     }
 
@@ -751,12 +766,42 @@ enum HostAdmission {
     DeferredStoreInbound,
 }
 
+/// Bounded once-per-admission wait for an active in-flight prefill leader sharing
+/// a deep prefix boundary so concurrent followers attach zero-copy instead of
+/// running redundant prefills.
+#[derive(Default)]
+struct PrefixCoalesceWait {
+    leader: Option<crate::scheduler::PrefixLeader>,
+    deadline: Option<std::time::Instant>,
+    completed: bool,
+}
+
+impl PrefixCoalesceWait {
+    fn defer(&mut self, leader: crate::scheduler::PrefixLeader, budget: std::time::Duration) {
+        self.leader = Some(leader);
+        self.deadline = Some(std::time::Instant::now() + budget);
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.leader.is_some()
+    }
+
+    fn finish(&mut self) {
+        self.leader = None;
+        self.deadline = None;
+        self.completed = true;
+    }
+}
+
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
 /// once; a failed recompute admission still waits for resources instead of polling lookups.
 #[derive(Default)]
 struct RestoreWait {
     started: Option<std::time::Instant>,
     retry_at: Option<std::time::Instant>,
+    /// Deadline for the brief outbound-pin admission deferral; independent of
+    /// host-restore cost deferral above.
+    outbound_pin_retry_at: Option<std::time::Instant>,
 }
 
 impl RestoreWait {
@@ -963,6 +1008,64 @@ impl Incoming {
                 self.blocked = None;
             }
         }
+        if self
+            .restore_wait
+            .outbound_pin_retry_at
+            .is_some_and(|deadline| now >= deadline)
+            && matches!(self.blocked, Some(AdmissionBlock::OutboundPins))
+        {
+            // Wake the request once so deferral can observe the expired deadline
+            // and admit instead of granting a fresh wait forever. The deadline
+            // itself is cleared only by the deferral decision.
+            self.blocked = None;
+        }
+    }
+
+    fn poll_coalesce_wait(&mut self, scheduler: &RequestScheduler, now: std::time::Instant) {
+        let Some(leader) = self.coalesce_wait.leader else {
+            return;
+        };
+        if self
+            .coalesce_wait
+            .deadline
+            .is_none_or(|deadline| now >= deadline)
+            || !scheduler.is_prefix_leader_active(leader)
+        {
+            self.coalesce_wait.finish();
+        }
+    }
+
+    fn awaits_coalesce(&self) -> bool {
+        self.coalesce_wait.is_waiting()
+    }
+
+    fn prefix_coalesce_budget(
+        &self,
+        scheduler: &RequestScheduler,
+        resident: u64,
+        matched: u64,
+        prefill_rate: f64,
+    ) -> std::time::Duration {
+        let policy = scheduler.policy();
+        if policy.prefix_coalesce_max_wait_ms == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let saved = estimated_prefill_saved_ns(
+            scheduler,
+            self.prompt.tokens.len(),
+            resident,
+            matched,
+            self.prompt_scored < self.prompt_score_end,
+            &self.prompt.data.spans,
+            &conditioned_inputs_from_images(&self.prompt.conditioned_inputs),
+            prefill_rate,
+        ) as f64
+            * 1e-9;
+        let seconds = (policy.prefix_coalesce_wait_fraction * saved).clamp(
+            policy.prefix_coalesce_min_wait_ms as f64 / 1000.0,
+            policy.prefix_coalesce_max_wait_ms as f64 / 1000.0,
+        );
+        std::time::Duration::from_secs_f64(seconds)
     }
 
     fn awaits_pool(&self, now: std::time::Instant) -> bool {
@@ -1352,6 +1455,11 @@ pub struct SleepReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     pub restored_bytes: u64,
+}
+
+struct PendingCacheReset {
+    reply: mpsc::SyncSender<Result<crate::execution::CacheResetReport>>,
+    started: std::time::Instant,
 }
 
 enum AdminCommand {
@@ -2756,6 +2864,7 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                coalesce_wait: PrefixCoalesceWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
             };
@@ -3021,6 +3130,14 @@ impl CopyoutResources {
 
 const COPY_GATE_DEFER_ACTIVE_PCT_ENV: &str = "FLARE_COPY_GATE_DEFER_ACTIVE_PCT";
 const DEFAULT_COPY_GATE_DEFER_ACTIVE_PCT: u8 = 25;
+/// Bound for draining idle outbound host-cache transfers before a cache reset.
+const DEFAULT_CACHE_RESET_DRAIN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+/// Brief bounded deferral for a VRAM-fitting admission while outbound
+/// host-cache transfers still pin device checkpoints. After this budget the
+/// request is admitted normally (possibly using host VMM pages).
+const DEFAULT_OUTBOUND_PIN_ADMISSION_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(250);
 
 fn parse_copy_gate_defer_active_pct(raw: Option<&std::ffi::OsStr>) -> Result<u8> {
     let Some(raw) = raw else {
@@ -3214,6 +3331,8 @@ struct Worker<'a> {
     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
     async_grammar_covers_standard: bool,
     async_grammar_covers_scored: bool,
+    cache_reset_drain_timeout: std::time::Duration,
+    outbound_pin_admission_wait: std::time::Duration,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -3234,6 +3353,8 @@ struct Worker<'a> {
     /// commands, or sleep transitions, which clear it; while it stays set, the spin-wait on
     /// in-flight frames skips rescanning the prefix tree.
     proactive_demotion_exhausted: bool,
+    /// Non-blocking cache-reset drain in progress, advanced each worker pass.
+    pending_cache_reset: Option<PendingCacheReset>,
 }
 
 fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
@@ -3390,6 +3511,8 @@ impl<'a> Worker<'a> {
             grammar_delivery: None,
             async_grammar_covers_standard: false,
             async_grammar_covers_scored: false,
+            cache_reset_drain_timeout: DEFAULT_CACHE_RESET_DRAIN_TIMEOUT,
+            outbound_pin_admission_wait: DEFAULT_OUTBOUND_PIN_ADMISSION_WAIT,
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -3405,6 +3528,7 @@ impl<'a> Worker<'a> {
             next_fanout_group: 0,
             kv_migration: None,
             proactive_demotion_exhausted: false,
+            pending_cache_reset: None,
         }
     }
 
@@ -3575,7 +3699,8 @@ impl<'a> Worker<'a> {
                             }
                             StoreOutcome::Retry(
                                 flare_selene::StoreReason::Queue
-                                | flare_selene::StoreReason::Slabs,
+                                | flare_selene::StoreReason::Slabs
+                                | flare_selene::StoreReason::Inflight,
                             ) => {
                                 retry_keys.insert(publication.key);
                                 next_pending.push(publication);
@@ -3601,9 +3726,12 @@ impl<'a> Worker<'a> {
             if pending.is_empty() {
                 break;
             }
+            let elapsed = started.elapsed();
+            if elapsed >= self.drain_store_timeout {
+                break;
+            }
             if !made_progress {
-                let elapsed = started.elapsed();
-                if stats.outbound_in_flight == 0 || elapsed >= self.drain_store_timeout {
+                if stats.outbound_in_flight == 0 {
                     break;
                 }
                 let remaining = self.drain_store_timeout.saturating_sub(elapsed);
@@ -3682,7 +3810,9 @@ impl<'a> Worker<'a> {
         let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
             matches!(
                 reason,
-                flare_selene::StoreReason::Queue | flare_selene::StoreReason::Slabs
+                flare_selene::StoreReason::Queue
+                    | flare_selene::StoreReason::Slabs
+                    | flare_selene::StoreReason::Inflight
             )
         });
         let trigger = !self.exports.is_empty()
@@ -3777,6 +3907,7 @@ impl<'a> Worker<'a> {
             if self.store.is_some() && !defer_store {
                 progress |= self.service_store()?;
             }
+            progress |= self.advance_cache_reset()?;
             progress |= self.admit_waiting(Some(executor))?;
             if progress {
                 self.proactive_demotion_exhausted = false;
@@ -3916,6 +4047,116 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
+    /// Advance a pending cache reset without blocking the worker loop. The
+    /// caller has already polled the host store this pass; when outbound
+    /// transfers (including async compression awaiting Stored) and GPU export
+    /// pins have drained or the bounded wait expired, reset the cache and
+    /// answer the admin request.
+    fn advance_cache_reset(&mut self) -> Result<bool> {
+        let Some(pending) = self.pending_cache_reset.as_ref() else {
+            return Ok(false);
+        };
+        let outbound = self
+            .store
+            .as_ref()
+            .map_or(0, |store| store.stats().outbound_in_flight);
+        let export_pins = self.exports.len();
+        let drained = outbound == 0 && export_pins == 0;
+        let timed_out = self.stop.load(Ordering::Acquire)
+            || pending.started.elapsed() >= self.cache_reset_drain_timeout;
+        if !drained && !timed_out {
+            return Ok(false);
+        }
+        let pending = self.pending_cache_reset.take().unwrap();
+        self.draining_for_sleep = false;
+        let result = self.scheduler.reset_prefix_cache();
+        self.flush_store_evictions();
+        self.update_metrics();
+        match (drained, result) {
+            (true, result) => {
+                let _ = pending.reply.send(result);
+            }
+            (false, Ok(report)) => {
+                let stats = self.store.as_ref().map(|s| s.stats()).unwrap_or_default();
+                let _ = pending.reply.send(Err(Error::admission(
+                    AdmissionError::Conflict,
+                    format!(
+                        "cache reset could not drain host-cache outbound pins within {:?}: {} outbound transfer(s) and {} GPU export pin(s) in flight, {} checkpoint(s) still resident",
+                        self.cache_reset_drain_timeout,
+                        stats.outbound_in_flight,
+                        export_pins,
+                        report.remaining_checkpoints,
+                    ),
+                )));
+            }
+            (false, Err(error)) => {
+                let _ = pending.reply.send(Err(error));
+            }
+        }
+        Ok(true)
+    }
+
+    /// True when admitting `incoming` now would spill a VRAM-fitting request to
+    /// host VMM pages because outbound host-cache transfers or independently
+    /// tracked GPU exports still pin device checkpoints. Defers once for a
+    /// bounded wait so completed transfers or ended exports can unpin before
+    /// the request is admitted.
+    fn defer_admission_for_outbound_pins(&mut self, incoming: &mut Incoming) -> Result<bool> {
+        let has_outbound_pins = self.store.is_some()
+            && (self.store_outbound_in_flight > 0 || !self.exports.is_empty())
+            && self.scheduler.has_pinned_checkpoints()
+            && self.scheduler.device_page_capacity() < self.config.limits.pages;
+        if !has_outbound_pins {
+            incoming.restore_wait.outbound_pin_retry_at = None;
+            if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                incoming.blocked = None;
+            }
+            return Ok(false);
+        }
+        if self.scheduler.active_request_count() != 0 {
+            incoming.restore_wait.outbound_pin_retry_at = None;
+            if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                incoming.blocked = None;
+            }
+            return Ok(false);
+        }
+        let spec = incoming.spec();
+        let Ok(plan) = self
+            .scheduler
+            .plan_admission_with_core_parameters(&spec, &incoming.prompt.core_parameters)
+        else {
+            return Ok(false);
+        };
+        let Some(demand) = self
+            .scheduler
+            .device_admission_demand_for_plan(&spec, &plan, None)
+        else {
+            return Ok(false);
+        };
+        if demand.tail_pages <= self.scheduler.free_device_page_count() {
+            incoming.restore_wait.outbound_pin_retry_at = None;
+            if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                incoming.blocked = None;
+            }
+            return Ok(false);
+        }
+        let now = std::time::Instant::now();
+        if let Some(deadline) = incoming.restore_wait.outbound_pin_retry_at {
+            if now >= deadline {
+                incoming.restore_wait.outbound_pin_retry_at = None;
+                if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                    incoming.blocked = None;
+                }
+                return Ok(false);
+            }
+        } else {
+            incoming.restore_wait.outbound_pin_retry_at =
+                Some(now + self.outbound_pin_admission_wait);
+        }
+        incoming.blocked = Some(AdmissionBlock::OutboundPins);
+        Ok(true)
+    }
+
     fn handle_admin_command<E: RuntimeExecutor>(
         &mut self,
         executor: &mut E,
@@ -3927,10 +4168,31 @@ impl<'a> Worker<'a> {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     return Ok(());
                 }
-                let result = self.scheduler.reset_prefix_cache();
-                self.flush_store_evictions();
-                self.update_metrics();
-                let _ = reply.send(result);
+                if self.pending_cache_reset.is_some() {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cache reset is already in progress",
+                    )));
+                    return Ok(());
+                }
+                if self.store.is_none() {
+                    let result = self.scheduler.reset_prefix_cache();
+                    self.flush_store_evictions();
+                    self.update_metrics();
+                    let _ = reply.send(result);
+                    return Ok(());
+                }
+                // Poll host-store completions in bounded drain mode across worker
+                // passes (releasing outbound GPU pins and suppressing new
+                // submissions) instead of sleeping inside the admin handler and
+                // stalling executor polling for concurrent requests.
+                self.draining_for_sleep = true;
+                self.pending_cache_reset = Some(PendingCacheReset {
+                    reply,
+                    started: std::time::Instant::now(),
+                });
+                let _ = self.service_store()?;
+                self.advance_cache_reset()?;
                 Ok(())
             }
             AdminCommand::EvictPrefixBranch {
@@ -3968,6 +4230,13 @@ impl<'a> Worker<'a> {
                 timeout,
                 reply,
             } => {
+                if self.pending_cache_reset.is_some() {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cache reset is in progress",
+                    )));
+                    return Ok(());
+                }
                 let result = self.handle_sleep(executor, level, timeout);
                 let fatal = result
                     .as_ref()
@@ -3986,6 +4255,13 @@ impl<'a> Worker<'a> {
                 }
             }
             AdminCommand::Wake(reply) => {
+                if self.pending_cache_reset.is_some() {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cache reset is in progress",
+                    )));
+                    return Ok(());
+                }
                 let result = self.handle_wake(executor);
                 let fatal = result
                     .as_ref()
@@ -4474,7 +4750,7 @@ impl<'a> Worker<'a> {
             return std::time::Duration::from_micros(50);
         }
         let now = std::time::Instant::now();
-        if self
+        let mut wait = if self
             .pending
             .iter()
             .any(|incoming| incoming.awaits_pool(now))
@@ -4486,7 +4762,20 @@ impl<'a> Worker<'a> {
             std::time::Duration::from_micros(100)
         } else {
             std::time::Duration::from_millis(2)
+        };
+        if let Some(earliest_coalesce) = self
+            .pending
+            .iter()
+            .chain(self.parked.iter().map(|(incoming, _)| incoming))
+            .filter_map(|incoming| incoming.coalesce_wait.deadline)
+            .min()
+        {
+            let remaining = earliest_coalesce
+                .saturating_duration_since(now)
+                .max(std::time::Duration::from_micros(50));
+            wait = wait.min(remaining);
         }
+        wait
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
@@ -4539,7 +4828,8 @@ impl<'a> Worker<'a> {
                 || !self.deferred_copyouts.is_empty()
                 || !self.deferred_active_copyouts.is_empty()
                 || self.scheduler.has_pending_publications()
-                || self.scheduler.has_inbound_waiting())
+                || self.scheduler.has_inbound_waiting()
+                || self.pending_cache_reset.is_some())
     }
 
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -5252,6 +5542,7 @@ impl<'a> Worker<'a> {
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
+                incoming.poll_coalesce_wait(&self.scheduler, now);
             }
             // Full scheduler stats would scan every cached checkpoint on each pass.
             let resources = (
@@ -5268,6 +5559,7 @@ impl<'a> Worker<'a> {
                     .blocked
                     .is_some_and(|block| block.is_blocked(resources))
                     && !incoming.awaits_pool(now)
+                    && !incoming.awaits_coalesce()
             };
             let parked = self
                 .parked
@@ -5324,7 +5616,46 @@ impl<'a> Worker<'a> {
             let pending_pool_answer = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
                 matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
             });
+            if self.defer_admission_for_outbound_pins(&mut incoming)? {
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                progress = true;
+                continue;
+            }
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
+            if parked.is_none()
+                && incoming.blocked.is_none()
+                && incoming.restore_wait.started.is_none()
+                && !incoming.coalesce_wait.completed
+                && incoming.prompt_scored >= incoming.prompt_score_end
+                && self.scheduler.policy().prefix_coalesce_max_wait_ms > 0
+                && self.scheduler.has_inflight_prefill_leader()
+            {
+                let candidate = incoming.spec();
+                if let Ok(plan) = self
+                    .scheduler
+                    .plan_admission_with_core_parameters_and_salt(
+                        &candidate,
+                        &incoming.prompt.core_parameters,
+                        incoming.prompt.cache_salt(),
+                    )
+                    && let Some(leader) = self.scheduler.inflight_prefix_leader(&plan)
+                {
+                    let wait = incoming.prefix_coalesce_budget(
+                        &self.scheduler,
+                        plan.resident_tokens(),
+                        leader.matched_tokens,
+                        self.prefill_rate,
+                    );
+                    if !wait.is_zero() {
+                        incoming.coalesce_wait.defer(leader, wait);
+                        self.pending.insert(position, incoming);
+                        continue;
+                    }
+                }
+            }
             let async_grammar_available = if incoming.prompt.prompt_logprobs {
                 self.async_grammar_covers_scored
             } else {
@@ -5555,11 +5886,61 @@ impl<'a> Worker<'a> {
                     let text_stops = if incoming.prompt.stop_strings.is_empty() {
                         None
                     } else {
+                        let reasoning_scope = match self
+                            .config
+                            .contract
+                            .frontend
+                            .reasoning
+                            .as_ref()
+                        {
+                            Some(reasoning) => match crate::model::reasoning_delimiter_tokens(
+                                self.frontend,
+                                &self.config.contract.frontend,
+                            ) {
+                                Ok(tokens) => {
+                                    let close = reasoning.close.clone();
+                                    let close_token = tokens
+                                        .into_iter()
+                                        .find(|(_, marker)| *marker == close)
+                                        .map(|(id, _)| id);
+                                    Some((
+                                        close,
+                                        incoming.prompt.reasoning_start.unwrap_or(true),
+                                        close_token,
+                                        incoming.prompt.reasoning_end_markers.clone(),
+                                        incoming.prompt.reasoning_close_spelling,
+                                    ))
+                                }
+                                Err(error) => {
+                                    self.scheduler.cancel(handle)?;
+                                    incoming.fail(error);
+                                    progress = true;
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
                         match super::stops::TextStops::new(
                             self.frontend,
                             incoming.prompt.stop_strings.clone(),
                         ) {
                             Ok(mut stops) => {
+                                if let Some((
+                                    close,
+                                    open,
+                                    close_token,
+                                    end_markers,
+                                    close_spelling,
+                                )) = reasoning_scope
+                                {
+                                    stops = stops.with_reasoning(
+                                        close,
+                                        open,
+                                        close_token,
+                                        end_markers,
+                                        close_spelling,
+                                    );
+                                }
                                 if incoming.prompt.logprobs {
                                     stops.track(self.frontend);
                                 }
@@ -5617,6 +5998,9 @@ impl<'a> Worker<'a> {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
                 incoming.record.max_tokens = incoming.prompt.max_new_tokens
                     .saturating_add(incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
+                self.metrics.admission_gpu_prefix(
+                    self.scheduler.request(handle)?.gpu_lookup_tokens(),
+                );
             }
             if !pending_pool_answer {
                 incoming.clear_pool_lookup();
@@ -5874,7 +6258,10 @@ impl<'a> Worker<'a> {
                     continue;
                 };
                 let record = &completion.records[lane.request.slot as usize];
-                if !matches!(record.status, 1 | 2) {
+                if live.error_code.is_some()
+                    || record.error_code != 0
+                    || !matches!(record.status, 1 | 2)
+                {
                     continue;
                 }
                 if kind.is_prefill() {
@@ -7387,10 +7774,14 @@ impl<'a> Worker<'a> {
                 .iter_mut()
                 .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
             {
-                let clear = match incoming.blocked {
+                let block = incoming.blocked;
+                let clear = match block {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => false,
+                    Some(AdmissionBlock::OutboundPins) => released,
+                    Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => {
+                        false
+                    }
                 };
                 if clear {
                     incoming.blocked = None;
@@ -7447,7 +7838,9 @@ impl<'a> Worker<'a> {
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
         if self.draining_for_sleep {
-            let _ = self.scheduler.take_publications();
+            // Leave queued publications in the scheduler: sleep/reset eviction
+            // filters out checkpoints that are gone, while a reset timeout or
+            // failed reset keeps them available for a later pass.
             self.metrics.store(store.stats());
             for handle in requeued {
                 self.requeue(handle, false);
@@ -8911,6 +9304,9 @@ mod tests {
                 ignore_eos: false,
                 cache_salt: None,
                 grammar: None,
+                reasoning_start: None,
+                reasoning_end_markers: vec![],
+                reasoning_close_spelling: true,
                 tml_guard: None,
                 preserve_message_anchor: false,
                 defer_uneconomical_anchor: false,
@@ -8938,6 +9334,7 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
+            coalesce_wait: PrefixCoalesceWait::default(),
             one_shot_mask: None,
             fanout_leader: None,
         };

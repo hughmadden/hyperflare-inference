@@ -115,6 +115,7 @@ mod tests {
             structured: false,
             start: OutputStart::Content,
             tools,
+            strip_tool_markup: false,
         })
         .with_tool_delimiters("<ctrl3>", "<ctrl4>");
         let stream = r#"before<ctrl3>{"name":"echo","arguments":{"text":"use <ctrl4> literally"}}<ctrl4>after"#;
@@ -158,6 +159,7 @@ mod tests {
             structured: false,
             start: OutputStart::Content,
             tools,
+            strip_tool_markup: false,
         })
         .with_tool_delimiters("<ctrl3>", "<ctrl4>");
         let mut items = vec![r#"quote \"<ctrl4>\" and slash \\<ctrl4>"#.to_owned()];

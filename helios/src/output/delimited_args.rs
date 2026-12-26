@@ -883,6 +883,7 @@ mod tests {
                 } else {
                     vec![]
                 },
+                strip_tool_markup: false,
             },
             &tool_spec(),
             Some(&reasoning_spec()),
@@ -1015,6 +1016,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: vec![json!({"type": "function", "function": {"name": "calc"}})],
+                strip_tool_markup: false,
             },
             &custom_tool,
             Some(&custom_reasoning),
@@ -1292,6 +1294,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Content,
                 tools: vec![json!({"type": "function", "function": {"name": "lookup"}})],
+                strip_tool_markup: false,
             },
             &utf8_tool,
             Some(&utf8_reasoning),
@@ -1340,6 +1343,7 @@ mod tests {
                     } else {
                         vec![]
                     },
+                    strip_tool_markup: false,
                 },
                 &tool_spec(),
                 Some(&reasoning_spec()),
