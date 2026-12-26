@@ -754,6 +754,9 @@ pub(super) async fn generate(
     State(state): State<Arc<HttpState>>,
     request: Request,
 ) -> Response {
+    if state.qos.is_some() {
+        return super::managed::unsupported_route().await;
+    }
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_IMAGES_GENERATIONS]
         .fetch_add(1, Ordering::Relaxed);
     let id = crate::security::random_id("img-");
@@ -768,7 +771,7 @@ pub(super) async fn generate(
         .unwrap_or("")
         .to_ascii_lowercase();
     // Item 7: read bounded body BEFORE taking an admission slot.
-    let bytes = match read_request_body(request.into_body(), state.max_body_bytes).await {
+    let bytes = match read_request_body(request.into_body(), state.effective_max_body_bytes()).await {
         Ok(bytes) => bytes,
         Err((status, message)) => {
             return with_request_id(http::error(Protocol::Chat, status, message), &id);
@@ -780,7 +783,7 @@ pub(super) async fn generate(
             return with_request_id(http::error(Protocol::Chat, status, message), &id);
         }
     };
-    let body = match http::decode_body(&bytes, &encoding, state.max_body_bytes) {
+    let body = match http::decode_body(&bytes, &encoding, state.effective_max_body_bytes()) {
         Ok(body) => body,
         Err((status, message)) => {
             return with_request_id(http::error(Protocol::Chat, status, message), &id);
@@ -1639,6 +1642,9 @@ pub(super) async fn edit(
     State(state): State<Arc<HttpState>>,
     request: Request,
 ) -> Response {
+    if state.qos.is_some() {
+        return super::managed::unsupported_route().await;
+    }
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_IMAGES_EDITS]
         .fetch_add(1, Ordering::Relaxed);
     let id = crate::security::random_id("img-");
@@ -1677,7 +1683,7 @@ pub(super) async fn edit(
         .unwrap_or("")
         .to_ascii_lowercase();
     // Item 7: read bounded body BEFORE taking an admission slot.
-    let bytes = match read_request_body(body, state.max_body_bytes).await {
+    let bytes = match read_request_body(body, state.effective_max_body_bytes()).await {
         Ok(bytes) => bytes,
         Err((status, message)) => {
             return with_request_id(http::error(Protocol::Chat, status, message), &id);
@@ -1708,7 +1714,7 @@ pub(super) async fn edit(
             Err(failure) => return rejection(&state, &id, "decode", failure),
         }
     } else {
-        let json_body = match http::decode_body(&bytes, &encoding, state.max_body_bytes) {
+        let json_body = match http::decode_body(&bytes, &encoding, state.effective_max_body_bytes()) {
             Ok(body) => body,
             Err((status, message)) => {
                 return with_request_id(http::error(Protocol::Chat, status, message), &id);
@@ -2490,6 +2496,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4301,6 +4308,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4862,6 +4870,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5568,6 +5577,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6024,6 +6034,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6373,6 +6384,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6571,6 +6583,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6988,6 +7001,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7251,6 +7265,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7518,6 +7533,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7898,6 +7914,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
 
         let idle_state = state.clone();
@@ -8151,6 +8168,7 @@ pub(crate) mod tests {
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
             observatory: crate::server::observatory::ObservatoryState::empty(),
+            qos: None,
         });
 
         let idle_state = state.clone();

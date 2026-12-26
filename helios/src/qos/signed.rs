@@ -7,9 +7,6 @@
 //! Ed25519 verification, strict JSON validation, and bounded replay protection
 //! for signed `POST /v1/chat/completions` Inference QoS v1 grants.
 
-// Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
-#![allow(dead_code)]
-
 use std::{
     borrow::Cow,
     cmp::Reverse,

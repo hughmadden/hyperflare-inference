@@ -139,6 +139,23 @@ impl CallerOwner {
         Self::Unauthenticated
     }
 
+    /// Derives caller ownership directly from an Ed25519-verified Signed QoS v1
+    /// grant subject, ignoring unsigned HTTP headers (`Item 2`, `N1`, `N7`).
+    ///
+    /// Uses a dedicated domain separator so signed-QoS subjects never collide
+    /// with header-derived or API-key-derived owners. Empty subjects fail closed
+    /// to an ephemeral single-request owner.
+    pub fn from_signed_subject(subject: &[u8]) -> Self {
+        if subject.is_empty() {
+            return Self::Ephemeral(random_bytes_32());
+        }
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"flare.owner.qos_subject.v1\0");
+        hasher.update(subject);
+        Self::Scoped(hasher.finalize().into())
+    }
+
     /// Returns `true` iff `self` owns a resource stored under `resource_owner`.
     pub fn owns(&self, resource_owner: &Self) -> bool {
         match (self, resource_owner) {
@@ -1300,5 +1317,39 @@ mod tests {
         let u_ranges = split_long_homogeneous_runs(&unicode_bomb, 1024).unwrap();
         let u_rejoined: String = u_ranges.iter().map(|r| &unicode_bomb[r.clone()]).collect();
         assert_eq!(u_rejoined, unicode_bomb);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn caller_owner_from_signed_subject_isolates_subjects_and_headers() {
+        let alice1 = CallerOwner::from_signed_subject(b"tenant-alice");
+        let alice2 = CallerOwner::from_signed_subject(b"tenant-alice");
+        let bob = CallerOwner::from_signed_subject(b"tenant-bob");
+        assert!(alice1.owns(&alice2));
+        assert!(!alice1.owns(&bob));
+        assert_eq!(alice1.cache_salt_bytes(), alice2.cache_salt_bytes());
+        assert_ne!(alice1.cache_salt_bytes(), bob.cache_salt_bytes());
+
+        // Fixed-width 16-byte QoS Scope::subject slices work identically.
+        let sub_a = CallerOwner::from_signed_subject(&[0x11u8; 16]);
+        let sub_a2 = CallerOwner::from_signed_subject(&[0x11u8; 16]);
+        let sub_b = CallerOwner::from_signed_subject(&[0x22u8; 16]);
+        assert!(sub_a.owns(&sub_a2));
+        assert!(!sub_a.owns(&sub_b));
+
+        // Domain separation: an unsigned --owner-header with the same value never collides.
+        let mut headers = HeaderMap::new();
+        let header_name = HeaderName::from_static("x-flare-owner");
+        headers.insert(header_name.clone(), "tenant-alice".parse().unwrap());
+        let from_header = CallerOwner::from_headers(&headers, Some(&header_name));
+        assert!(!alice1.owns(&from_header));
+        assert_ne!(alice1.cache_salt_bytes(), from_header.cache_salt_bytes());
+
+        // Empty subject fails closed to Ephemeral and never shares ownership or cache salt.
+        let empty1 = CallerOwner::from_signed_subject(b"");
+        let empty2 = CallerOwner::from_signed_subject(b"");
+        assert!(!empty1.owns(&empty2));
+        assert!(empty1.cache_salt_bytes().is_some());
+        assert_ne!(empty1.cache_salt_bytes(), empty2.cache_salt_bytes());
     }
 }

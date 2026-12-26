@@ -29,6 +29,7 @@ mod hub;
 mod inspect;
 #[cfg(unix)]
 mod launch;
+mod managed;
 #[cfg(unix)]
 mod orbit;
 mod parallax;
@@ -435,7 +436,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         args.core = Some(primary);
     }
     let bind = args.bind_address();
-    let advertise = !args.no_advertise;
+    let qos_verifier = managed::prepare_run(&args, bind)?;
+    let advertise = managed::effective_advertise(args.no_advertise, qos_verifier.as_ref());
     let cost_cache = !args.scheduler.no_scheduler_cost_cache;
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
@@ -695,6 +697,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     };
     let cluster = match cluster {
         Some((cluster, cluster::Membership::Peer(stream), address)) => {
+            if cluster.rank != 0 && qos_verifier.is_some() {
+                return Err("signed QoS verifier options apply only to rank zero".into());
+            }
             serve_peer(owner, &cluster, stream, &address, progress, routing)?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
@@ -804,7 +809,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         config["audio_voices_dir"] = dir.to_string_lossy().into_owned().into();
     }
     phase.finish(config["model_id"].as_str().unwrap_or_default());
-    serve(owner, config, progress, cluster, routing, advertise, cost_cache)?;
+    serve(
+        owner,
+        config,
+        progress,
+        cluster,
+        routing,
+        advertise,
+        cost_cache,
+        qos_verifier,
+    )?;
     #[cfg(unix)]
     if let Some(peers) = launched {
         peers.finish().map_err(|e| e.to_string())?;
@@ -1392,6 +1406,7 @@ fn orbit_command(
             )
         }
         cli::OrbitCommand::Run(run) => {
+            managed::validate_orbit_run(&run).map_err(orbit::Failure::from)?;
             let run_matches = matches.subcommand_matches("run").unwrap();
             controller.run(
                 run.core.as_deref(),
@@ -1499,9 +1514,10 @@ fn serve(
     routing: cluster::Routing,
     advertise: bool,
     cost_cache: bool,
+    qos_verifier: Option<flare_helios::server::QosVerifierConfig>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress, advertise, cost_cache);
+        return serve_local(owner, config, progress, advertise, cost_cache, qos_verifier);
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -1521,7 +1537,8 @@ fn serve(
         None => (!manifests.is_empty())
             .then_some(flare_helios::execution::RankPeers::Threads(manifests)),
     };
-    let bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
+    let mut bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
+    managed::apply_server_config(&mut bootstrap.server, qos_verifier)?;
     let vocab = if bootstrap.model.contract.vocabulary > 0 {
         bootstrap.model.contract.vocabulary
     } else {
@@ -1618,6 +1635,7 @@ fn serve_local(
     mut progress: StartupProgress,
     advertise: bool,
     cost_cache: bool,
+    qos_verifier: Option<flare_helios::server::QosVerifierConfig>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
@@ -1628,6 +1646,7 @@ fn serve_local(
     #[cfg(not(target_os = "linux"))]
     let _ = cost_cache;
     loaded.server_config_mut().log_to_stderr = true;
+    managed::apply_server_config(loaded.server_config_mut(), qos_verifier)?;
     phase.finish("tokenizer ready");
     let phase = progress.phase("Start server", None);
     let session = loaded.start().map_err(|failure| failure.message)?;

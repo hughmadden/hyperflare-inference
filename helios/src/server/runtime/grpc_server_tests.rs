@@ -325,6 +325,7 @@ async fn spawn_grpc_http_server_with_admin(
         aliases,
         overlays: crate::server::overlays::OverlayManager::empty(),
         observatory: crate::server::observatory::ObservatoryState::empty(),
+        qos: None,
     });
     let app = router(state, &served_names, 1024 * 1024);
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4019,6 +4020,7 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         traces: Arc::new(crate::server::traces::TraceStore::default()),
+        qos: None,
     });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1418,6 +1418,29 @@ impl ModelCatalog {
     pub(super) fn accepts(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
     }
+
+    /// Render OpenAI `/v1/models` filtered strictly to the model/alias names permitted by
+    /// `allowed_targets` (e.g., Signed QoS `VerifierConfig::targets`).
+    pub(super) fn list_filtered(&self, allowed_targets: &HashSet<String>) -> Json<Value> {
+        let data: Vec<&Value> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, entry)| {
+                entry
+                    .card
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| allowed_targets.contains(id))
+                    || self
+                        .by_name
+                        .iter()
+                        .any(|(name, &entry_idx)| entry_idx == *idx && allowed_targets.contains(name))
+            })
+            .map(|(_, entry)| &entry.card)
+            .collect();
+        Json(json!({"object": "list", "data": data}))
+    }
 }
 
 #[cfg(test)]

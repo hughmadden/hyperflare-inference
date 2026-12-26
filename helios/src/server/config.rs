@@ -880,6 +880,7 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            qos_verifier: None,
             admin_bind,
             lora_dir,
             lora_overlays,
@@ -1633,6 +1634,18 @@ mod tests {
         legacy["assets"]["chat_template"] = template_asset.clone();
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
+        assert!(loaded.server.qos_verifier.is_none());
+        {
+            let mut injected = legacy.clone();
+            injected["qos_verifier"] = json!({
+                "v": 1,
+                "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "targets": {"test-model": "flash"},
+                "vip_slots": 0
+            });
+            let loaded = Bootstrap::load(&injected.to_string(), &manifest).unwrap();
+            assert!(loaded.server.qos_verifier.is_none());
+        }
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
         for preference in ["balanced", "throughput"] {
             let mut configured = legacy.clone();

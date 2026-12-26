@@ -148,6 +148,16 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
     };
     (status(&failure), message)
 }
+
+fn sanitize_qos_failure(failure: Error) -> Error {
+    match failure {
+        Error::Admission(AdmissionError::Conflict(_)) => Error::admission(
+            AdmissionError::Conflict,
+            "signed QoS grant conflicts with an active scope revision",
+        ),
+        other => other,
+    }
+}
 pub(super) type DecodedJsonBody<'a> = std::result::Result<(Value, Cow<'a, [u8]>), (StatusCode, String)>;
 
 pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
@@ -460,6 +470,7 @@ pub(super) struct GenerationIngress {
     pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
     pub(super) admitted_at: Instant,
     pub(super) ingress_ns: u64,
+    pub(super) qos: Option<super::managed::SignedQosIngress>,
 }
 
 pub(super) async fn start_generation(
@@ -479,7 +490,26 @@ pub(super) async fn start_generation(
         ws_local_cache,
         admitted_at,
         ingress_ns,
+        qos,
     } = request_ingress;
+    if state.qos.is_some() && qos.is_none() {
+        return StartGenerationResult::Error {
+            status: StatusCode::FORBIDDEN,
+            body: protocol.error(StatusCode::FORBIDDEN, "signed QoS grant is required"),
+            request_id: None,
+        };
+    }
+    if qos.is_some() && (protocol != Protocol::Chat || mode != StartMode::Http) {
+        return StartGenerationResult::Error {
+            status: StatusCode::NOT_FOUND,
+            body: protocol.error(
+                StatusCode::NOT_FOUND,
+                "endpoint is not available when signed QoS mode is enabled",
+            ),
+            request_id: None,
+        };
+    }
+    let has_qos = qos.is_some();
     let count = mode.is_count();
     let is_websocket = mode.is_websocket();
     let permit = match state.frontend_slots.clone().acquire_owned().await {
@@ -501,8 +531,13 @@ pub(super) async fn start_generation(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let mut decoded =
-            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let mut decoded = decode_request(
+            protocol,
+            &bytes,
+            &encoding,
+            prepare_state.effective_max_body_bytes(),
+            count,
+        )?;
         super::overlays::validate_client_lab_controls_with_images(
             admin_authorized,
             decoded.untrusted_spans_supplied,
@@ -574,6 +609,41 @@ pub(super) async fn start_generation(
                     .thinking_token_budget
                     .map(|tokens| super::inference::ThinkingBudget::Required(u64::from(tokens))));
         }
+        let size = decoded
+            .request
+            .generation_count()
+            .map_err(preparation_error)?;
+        if has_qos {
+            if size != 1 {
+                return Err(PreparationError::Http(
+                    StatusCode::BAD_REQUEST,
+                    "signed QoS chat requests require n=1".into(),
+                ));
+            }
+            if decoded
+                .request
+                .options
+                .output_limit
+                .is_some_and(|limit| limit == 0 || limit > i32::MAX as u64)
+            {
+                return Err(PreparationError::Http(
+                    StatusCode::BAD_REQUEST,
+                    "signed QoS chat requests require an output token limit between 1 and 2147483647"
+                        .into(),
+                ));
+            }
+            if decoded
+                .request
+                .options
+                .thinking_budget
+                .is_some_and(|budget| budget.tokens() == 0)
+            {
+                return Err(PreparationError::Http(
+                    StatusCode::BAD_REQUEST,
+                    "signed QoS chat requests require a positive thinking_token_budget".into(),
+                ));
+            }
+        }
         let (model, grammar) = prepare_state.text_runtime().map_err(PreparationError::Failure)?;
         let tool_grammars = decoded
             .request
@@ -588,10 +658,6 @@ pub(super) async fn start_generation(
                 })
             })
             .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
-        let size = decoded
-            .request
-            .generation_count()
-            .map_err(preparation_error)?;
         if size > prepare_state.ingress_capacity {
             return Err(PreparationError::Http(
                 StatusCode::BAD_REQUEST,
@@ -819,6 +885,21 @@ pub(super) async fn start_generation(
             };
         }
     };
+    if has_qos && (!zero.is_empty() || prompts.len() != 1 || prompts[0].max_new_tokens == 0) {
+        let e = Error::admission(
+            AdmissionError::Invalid,
+            "signed QoS chat requests require a single positive-generation prompt",
+        );
+        if state.log_to_stderr {
+            log_failure(&id, "admission", &e);
+        }
+        let (status, body) = failure_body(&state, protocol, e);
+        return StartGenerationResult::Error {
+            status,
+            body,
+            request_id: Some(id),
+        };
+    }
     let (model, _) = match state.text_runtime() {
         Ok(pair) => pair,
         Err(e) => {
@@ -839,11 +920,22 @@ pub(super) async fn start_generation(
         let observation = (continuous_usage
             || (observation.token_ids && matches!(protocol, Protocol::Chat | Protocol::Completions)))
             .then_some(observation.timestamps);
-        model.generate_for_output(prompts, observation)
+        match qos {
+            Some(signed) => model.generate_for_output_with_tracked_qos(
+                prompts,
+                observation,
+                signed.grant,
+                signed.vip_slots,
+                signed.in_transit_guard,
+                signed.in_transit_tracker,
+            ),
+            None => model.generate_for_output(prompts, observation),
+        }
     };
     let mut generation = match submitted {
         Ok(g) => g,
         Err(e) => {
+            let e = if has_qos { sanitize_qos_failure(e) } else { e };
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
             }
@@ -855,8 +947,9 @@ pub(super) async fn start_generation(
             };
         }
     };
-    let mut pending_clamps = if !decoded.stream {
+    let mut pending_clamps = if !decoded.stream || has_qos {
         if let Err(e) = runtime::await_admission(&mut generation).await {
+            let e = if has_qos { sanitize_qos_failure(e) } else { e };
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
             }
@@ -1353,6 +1446,9 @@ pub(super) async fn generate(
     State(state): State<Arc<HttpState>>,
     request: Request,
 ) -> Response {
+    if state.qos.is_some() {
+        return super::managed::unsupported_route().await;
+    }
     let ingress_ns = observation::monotonic_ns();
     let protocol = Protocol::from_path(request.uri().path());
     let count = request.uri().path() == "/v1/messages/count_tokens";
@@ -1392,7 +1488,7 @@ pub(super) async fn generate(
     // Read and size-bound the body BEFORE taking a generation admission permit (Item 7).
     let bytes = match super::read_bounded_body(
         request.into_body(),
-        state.max_body_bytes,
+        state.effective_max_body_bytes(),
         std::time::Duration::from_secs(30),
     )
     .await
@@ -1413,6 +1509,35 @@ pub(super) async fn generate(
         );
     }
     let admitted_at = Instant::now();
+    execute_http_generation(
+        state,
+        protocol,
+        count,
+        GenerationIngress {
+            bytes,
+            encoding,
+            cache_write_policy,
+            admin_authorized,
+            owner,
+            trace_enabled,
+            ingress,
+            ws_local_cache: None,
+            admitted_at,
+            ingress_ns,
+            qos: None,
+        },
+    )
+    .await
+}
+
+pub(super) async fn execute_http_generation(
+    state: Arc<HttpState>,
+    protocol: Protocol,
+    count: bool,
+    request_ingress: GenerationIngress,
+) -> Response {
+    let admitted_at = request_ingress.admitted_at;
+    let trace_enabled = request_ingress.trace_enabled;
     let mut first_response = state
         .first_response
         .observe(admitted_at, state.runtime.metrics_handle());
@@ -1428,18 +1553,7 @@ pub(super) async fn generate(
         } else {
             StartMode::Http
         },
-        GenerationIngress {
-            bytes,
-            encoding,
-            cache_write_policy,
-            admin_authorized,
-            owner,
-            trace_enabled,
-            ingress,
-            ws_local_cache: None,
-            admitted_at,
-            ingress_ns,
-        },
+        request_ingress,
     )
     .await
     {

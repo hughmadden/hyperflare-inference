@@ -2260,7 +2260,7 @@ impl ModelRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments, dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn start_with_graph_cost_cache_and_qos(
         manifest: ExecutionManifest,
         config: ModelConfig,
@@ -2985,13 +2985,11 @@ impl ModelRuntime {
         check_async_transfers_health(&self.metrics).is_ok()
     }
 
-    #[allow(dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
     pub(super) fn active_vip_count(&self) -> usize {
         self.active_vips.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
-    #[allow(dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
     pub(crate) fn set_active_vip_count_for_test(&self, count: usize) {
         self.active_vips.store(count, Ordering::Release);
     }
@@ -3318,7 +3316,6 @@ impl ModelRuntime {
         )
     }
 
-    #[allow(dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
     pub(crate) fn generate_for_output_with_tracked_qos(
         &self,
         prompts: Vec<Prompt>,

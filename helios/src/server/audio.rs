@@ -3209,6 +3209,7 @@ mod tests {
                 ),
                 overlays: crate::server::overlays::OverlayManager::empty(),
                 observatory: crate::server::observatory::ObservatoryState::empty(),
+                qos: None,
             });
             let app = super::super::router(state.clone(), &served_names, max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4382,6 +4383,7 @@ mod tests {
             ),
             overlays: super::super::overlays::OverlayManager::empty(),
             observatory: super::super::observatory::ObservatoryState::empty(),
+            qos: None,
         });
         let idle_state = state.clone();
         let idle_task = tokio::spawn(async move {
@@ -4621,6 +4623,7 @@ mod tests {
             aliases: Arc::clone(&srv.state.aliases),
             overlays: Arc::clone(&srv.state.overlays),
             observatory: Arc::clone(&srv.state.observatory),
+            qos: None,
         });
         let adm_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let adm_addr = adm_tcp.local_addr().unwrap();

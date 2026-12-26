@@ -16,6 +16,8 @@ mod images;
 mod inference;
 mod listener;
 mod latency;
+mod managed;
+pub use crate::qos::signed::VerifierConfig as QosVerifierConfig;
 pub use latency::FirstResponseSnapshot;
 mod metrics;
 mod models;
@@ -220,6 +222,8 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Validated signed QoS v1 verifier configuration supplied out of band by the CLI.
+    pub qos_verifier: Option<QosVerifierConfig>,
     /// Optional dedicated loopback bind address for `/admin/*` overlay endpoints.
     ///
     /// Must be a loopback IP (`127.0.0.1` / `::1`). When unset, `/admin/*` endpoints are
@@ -258,6 +262,7 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            qos_verifier: None,
             admin_bind: None,
             lora_dir: None,
             lora_overlays: Vec::new(),
@@ -293,6 +298,13 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.healthy(),
             Self::Diffusion(diffusion) => diffusion.healthy(),
+        }
+    }
+
+    fn active_vip_count(&self) -> usize {
+        match self {
+            Self::Text { model, .. } => model.active_vip_count(),
+            Self::Diffusion(_) => 0,
         }
     }
 
@@ -506,6 +518,8 @@ pub(crate) struct HttpState {
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
     chat_prefixes: Mutex<http::ChatPrefixCache>,
     traces: Arc<traces::TraceStore>,
+    /// Signed QoS v1 ingress gate, VIP seat reservation, and upload concurrency limiter.
+    qos: Option<managed::ManagedQos>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -851,6 +865,13 @@ impl HttpState {
         })
     }
 
+    fn effective_max_body_bytes(&self) -> usize {
+        match &self.qos {
+            Some(qos) => qos.max_body_bytes(),
+            None => self.max_body_bytes,
+        }
+    }
+
     /// Records the generated-token counter, retaining one sample at or before the window start.
     fn sample_generated(&self) {
         let now = Instant::now();
@@ -1129,6 +1150,19 @@ impl Server {
             resolved_aliases,
             config.thinking_token_budget,
         )));
+        let managed_qos = match &config.qos_verifier {
+            Some(verifier) => {
+                let alias_guard = aliases.read().unwrap_or_else(|e| e.into_inner());
+                Some(managed::ManagedQos::from_config(
+                    verifier,
+                    &config,
+                    &model,
+                    &capabilities,
+                    &alias_guard,
+                )?)
+            }
+            None => None,
+        };
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -1166,7 +1200,7 @@ impl Server {
                 None
             };
             let runtime = Arc::new(unsafe {
-                ModelRuntime::start_with_graph_cost_cache(
+                ModelRuntime::start_with_graph_cost_cache_and_qos(
                     manifest,
                     model,
                     config.queue_capacity,
@@ -1177,6 +1211,7 @@ impl Server {
                     config.diffusion_scheduling_policy,
                     config.log_to_stderr,
                     graph_cost_cache,
+                    managed_qos.is_some(),
                 )?
             });
             ServingRuntime::Text {
@@ -1383,6 +1418,7 @@ impl Server {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
             traces: Arc::new(traces::TraceStore::default()),
+            qos: managed_qos,
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) =
@@ -1425,9 +1461,16 @@ impl Server {
                         }
                     };
                     let address = listener.local_addr().map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?;
-                    let mount_admin_on_main = match config.admin_bind {
-                        Some(admin_bind) => admin_bind == config.bind || admin_bind == address,
-                        None => address.ip().to_canonical().is_loopback(),
+                    let mount_admin_on_main = if state.qos.is_some() {
+                        false
+                    } else {
+                        match config.admin_bind {
+                            Some(admin_bind) => {
+                                managed::same_canonical_socket(admin_bind, config.bind)
+                                    || managed::same_canonical_socket(admin_bind, address)
+                            }
+                            None => address.ip().to_canonical().is_loopback(),
+                        }
                     };
                     let dedicated_admin_listener = match config.admin_bind {
                         Some(admin_bind) if !mount_admin_on_main => {
@@ -1450,6 +1493,13 @@ impl Server {
                                     error,
                                 )))
                             })?;
+                            if state.qos.is_some()
+                                && let Err(error) =
+                                    managed::validate_post_bind_admin_port(address, admin_addr)
+                            {
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
                             Some((
                                 admin_addr,
                                 listener::HttpListener::with_limits(
@@ -1492,16 +1542,21 @@ impl Server {
                     let admin_served_names = config.served_names.clone();
                     let admin_max_body_bytes = config.max_body_bytes;
                     let admin_serving = dedicated_admin_listener.map(|(_, admin_listener)| {
-                        let admin_router = router(
-                            state.clone(),
-                            &admin_served_names,
-                            admin_max_body_bytes,
-                        )
-                        .route_layer(middleware::from_fn(overlays::require_loopback_peer))
-                        .merge(overlays::admin_router(state.clone()))
-                        .merge(observatory::admin_router(state.clone()))
-                        .merge(traces::admin_router(state.clone()))
-                        .layer(Extension(AdminListenerEnabled(true)));
+                        let admin_router = if state.qos.is_some() {
+                            managed::admin_only_router(state.clone())
+                                .layer(Extension(AdminListenerEnabled(true)))
+                        } else {
+                            router(
+                                state.clone(),
+                                &admin_served_names,
+                                admin_max_body_bytes,
+                            )
+                            .route_layer(middleware::from_fn(overlays::require_loopback_peer))
+                            .merge(overlays::admin_router(state.clone()))
+                            .merge(observatory::admin_router(state.clone()))
+                            .merge(traces::admin_router(state.clone()))
+                            .layer(Extension(AdminListenerEnabled(true)))
+                        };
                         tokio::spawn(async move {
                             listener::serve_http(admin_listener, admin_router, async {
                                 let _ = admin_drain_rx.await;
@@ -1767,6 +1822,9 @@ impl Drop for Server {
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
 pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+    if state.qos.is_some() {
+        return managed::router(state, served_names, max_body_bytes);
+    }
     if !served_names.is_empty() {
         state
             .aliases
@@ -1864,11 +1922,13 @@ async fn health(State(state): State<Arc<HttpState>>) -> Response {
         );
     }
     let sleep = state.runtime.sleep_status();
-    if sleep.is_sleeping {
+    let mut response = if sleep.is_sleeping {
         Json(json!({"status": "sleeping", "level": sleep.level})).into_response()
     } else {
         Json(json!({"status": "ok"})).into_response()
-    }
+    };
+    managed::attach_audience_header(&state, &mut response);
+    response
 }
 
 const DEFAULT_SLEEP_TIMEOUT_SECS: u64 = 30;
@@ -2698,16 +2758,21 @@ async fn admin_authorize(
     next: Next,
 ) -> Response {
     if let Some(admin_key) = &state.admin_api_key {
-        let bearer = request
+        let mut auth_values = request
             .headers()
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
-        if !bearer.is_some_and(|v| constant_time_eq(v, admin_key.as_bytes())) {
+            .get_all(axum::http::header::AUTHORIZATION)
+            .iter();
+        let authorization = auth_values.next();
+        let duplicate_authorization = auth_values.next().is_some();
+        let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+        if duplicate_authorization
+            || !bearer.is_some_and(|v| constant_time_eq(v, admin_key.as_bytes()))
+        {
             return error(StatusCode::UNAUTHORIZED, "missing or invalid admin API key");
         }
         return next.run(request).await;
     }
-    if state.allow_unauthenticated_admin {
+    if state.qos.is_none() && state.allow_unauthenticated_admin {
         if !matches!(
             *request.method(),
             axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
@@ -2754,13 +2819,19 @@ async fn admit_control(
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
-        let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
+        let mut auth_values = request
+            .headers()
+            .get_all(axum::http::header::AUTHORIZATION)
+            .iter();
+        let authorization = auth_values.next();
+        let duplicate_authorization = auth_values.next().is_some();
         let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
         let anthropic = (protocol == protocol::Protocol::Messages)
             .then(|| request.headers().get("x-api-key"))
             .flatten()
             .map(|v| v.as_bytes());
-        let valid = (authorization.is_none() || bearer.is_some())
+        let valid = !duplicate_authorization
+            && (authorization.is_none() || bearer.is_some())
             && bearer
                 .or(anthropic)
                 .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
@@ -2820,54 +2891,148 @@ enum AdmitOutcome {
     Rejected((StatusCode, String)),
 }
 
-fn try_admit_generation(state: &HttpState) -> AdmitOutcome {
-    if !state.runtime.healthy() {
+fn acquire_ingress_slot_for_lane(
+    state: &HttpState,
+    lane_is_vip: Option<bool>,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+    if state.ingress_slots.is_closed() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable".into(),
+        ));
+    }
+    let effective_limit = state.ingress_capacity;
+    let in_use = effective_limit.saturating_sub(state.ingress_slots.available_permits());
+    // Discount only VIPs actually seated in `Worker.active`, matching
+    // `Worker::select_qos_candidate` so queued/preparing VIPs cannot let
+    // ordinary traffic consume reserved VIP permits and strand idle GPU seats.
+    let vip_headroom = match (&state.qos, lane_is_vip) {
+        (Some(qos), Some(false)) => qos
+            .vip_slots()
+            .saturating_sub(state.runtime.active_vip_count())
+            .min(effective_limit.saturating_sub(1)),
+        _ => 0,
+    };
+    let lane_limit = effective_limit.saturating_sub(vip_headroom);
+    if in_use >= lane_limit {
+        if state.ingress_slots.is_closed() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prepared model runtime is unavailable".into(),
+            ));
+        }
+        state
+            .runtime
+            .metrics()
+            .admission_rejected(metrics::AdmissionLimit::HttpSlots);
+        let mut message = if vip_headroom > 0 && in_use < effective_limit {
+            format!(
+                "native HTTP admission is full for ordinary traffic: {} of {} slots in use ({vip_headroom} reserved for VIP)",
+                in_use, effective_limit
+            )
+        } else {
+            format!(
+                "native HTTP admission is full: {} requests are active or queued",
+                effective_limit
+            )
+        };
+        if !state.capacity_hint.is_empty() {
+            message = format!("{message}; {}", state.capacity_hint);
+        }
+        return Err((StatusCode::TOO_MANY_REQUESTS, message));
+    }
+    state
+        .ingress_slots
+        .clone()
+        .try_acquire_owned()
+        .map(Arc::new)
+        .map_err(|err| match err {
+            tokio::sync::TryAcquireError::Closed => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prepared model runtime is unavailable".into(),
+            ),
+            tokio::sync::TryAcquireError::NoPermits => {
+                state
+                    .runtime
+                    .metrics()
+                    .admission_rejected(metrics::AdmissionLimit::HttpSlots);
+                let mut message = format!(
+                    "native HTTP admission is full: {} requests are active or queued",
+                    effective_limit
+                );
+                if !state.capacity_hint.is_empty() {
+                    message = format!("{message}; {}", state.capacity_hint);
+                }
+                (StatusCode::TOO_MANY_REQUESTS, message)
+            }
+        })
+}
+
+fn try_admit_generation_for_lane(state: &HttpState, lane_is_vip: Option<bool>) -> AdmitOutcome {
+    let accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.runtime.healthy() || state.ingress_slots.is_closed() {
         return AdmitOutcome::Rejected((
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable".into(),
         ));
     }
-    let result = acquire_ingress_checked(
-        &state.accepting,
-        &state.sleep_paused_admission,
-        &state.ingress_slots,
-    );
-    match result {
-        Ok(permit) => AdmitOutcome::Admitted(Arc::new(permit)),
-        Err((IngressRejection::Paused, sleep_paused)) => {
-            let message = if state.runtime.sleep_status().is_sleeping {
-                "server is sleeping"
-            } else {
-                "HTTP admission is paused"
-            };
-            let err = (StatusCode::SERVICE_UNAVAILABLE, message.into());
-            if sleep_paused {
-                AdmitOutcome::SleepPaused(err)
-            } else {
-                AdmitOutcome::Rejected(err)
-            }
-        }
-        Err((IngressRejection::Full, _)) => {
-            state
-                .runtime
-                .metrics()
-                .admission_rejected(metrics::AdmissionLimit::HttpSlots);
-            let mut message = format!(
-                "native HTTP admission is full: {} requests are active or queued",
-                state.ingress_capacity
-            );
-            if !state.capacity_hint.is_empty() {
-                message = format!("{message}; {}", state.capacity_hint);
-            }
-            AdmitOutcome::Rejected((StatusCode::TOO_MANY_REQUESTS, message))
-        }
+    if !*accepting {
+        let sleep_paused = state.sleep_paused_admission.load(Ordering::Acquire);
+        let message = if state.runtime.sleep_status().is_sleeping {
+            "server is sleeping"
+        } else {
+            "HTTP admission is paused"
+        };
+        let err = (StatusCode::SERVICE_UNAVAILABLE, message.into());
+        return if sleep_paused {
+            AdmitOutcome::SleepPaused(err)
+        } else {
+            AdmitOutcome::Rejected(err)
+        };
+    }
+    match acquire_ingress_slot_for_lane(state, lane_is_vip) {
+        Ok(permit) => AdmitOutcome::Admitted(permit),
+        Err(err) => AdmitOutcome::Rejected(err),
     }
 }
 
+fn check_signed_ingress_available(
+    state: &HttpState,
+) -> std::result::Result<(), (StatusCode, String)> {
+    let accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.runtime.healthy() || state.ingress_slots.is_closed() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable".into(),
+        ));
+    }
+    if *accepting {
+        return Ok(());
+    }
+    let sleep_paused = state.sleep_paused_admission.load(Ordering::Acquire);
+    if sleep_paused && state.wake_on_request && state.runtime.healthy() {
+        return Ok(());
+    }
+    let message = if state.runtime.sleep_status().is_sleeping {
+        "server is sleeping"
+    } else {
+        "HTTP admission is paused"
+    };
+    Err((StatusCode::SERVICE_UNAVAILABLE, message.into()))
+}
+
+#[cfg(test)]
 fn admit_generation(
     state: &HttpState,
 ) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
-    match try_admit_generation(state) {
+    admit_generation_for_lane(state, None)
+}
+
+fn admit_generation_for_lane(
+    state: &HttpState,
+    lane_is_vip: Option<bool>,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+    match try_admit_generation_for_lane(state, lane_is_vip) {
         AdmitOutcome::Admitted(permit) => Ok(permit),
         AdmitOutcome::SleepPaused(err) | AdmitOutcome::Rejected(err) => Err(err),
     }
@@ -2901,11 +3066,25 @@ impl Drop for ActivityTouchGuard {
 async fn admit_generation_with_wake(
     state: &Arc<HttpState>,
 ) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
-    let permit = match try_admit_generation(state) {
+    admit_generation_for_lane_with_wake(state, None).await
+}
+
+async fn admit_verified_signed_generation(
+    state: &Arc<HttpState>,
+    lane_is_vip: bool,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+    admit_generation_for_lane_with_wake(state, Some(lane_is_vip)).await
+}
+
+async fn admit_generation_for_lane_with_wake(
+    state: &Arc<HttpState>,
+    lane_is_vip: Option<bool>,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+    let permit = match try_admit_generation_for_lane(state, lane_is_vip) {
         AdmitOutcome::Admitted(permit) => permit,
         AdmitOutcome::SleepPaused(_) if state.wake_on_request && state.runtime.healthy() => {
             wake_for_request(state).await?;
-            admit_generation(state)?
+            admit_generation_for_lane(state, lane_is_vip)?
         }
         AdmitOutcome::SleepPaused(err) | AdmitOutcome::Rejected(err) => return Err(err),
     };
@@ -2913,8 +3092,10 @@ async fn admit_generation_with_wake(
     Ok(permit)
 }
 
+#[cfg(test)]
 enum IngressRejection { Paused, Full }
 
+#[cfg(test)]
 fn acquire_ingress_checked(
     accepting: &Mutex<bool>,
     sleep_paused_admission: &AtomicBool,
@@ -3000,6 +3181,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         aliases,
         overlays: overlays::OverlayManager::empty(),
         observatory: observatory::ObservatoryState::empty(),
+        qos: None,
     }
 }
 

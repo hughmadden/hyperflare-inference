@@ -5719,6 +5719,7 @@ fn http_state_for_manifest(
         wake_on_request: false,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
+        qos: None,
     })
 }
 
@@ -16946,6 +16947,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         wake_on_request: false,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
+        qos: None,
     });
     let app = super::super::router(state.clone(), &[], 65536);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -17343,6 +17345,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         wake_on_request: false,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
+        qos: None,
     });
     let app = super::super::router(state.clone(), &[], 65536);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -17861,6 +17864,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         ),
         overlays: super::super::overlays::OverlayManager::empty(),
         observatory: super::super::observatory::ObservatoryState::empty(),
+        qos: None,
     });
 
     let idle_state = state.clone();
@@ -18230,6 +18234,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         ),
         overlays: super::super::overlays::OverlayManager::empty(),
         observatory: super::super::observatory::ObservatoryState::empty(),
+        qos: None,
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -18442,6 +18447,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         aliases,
         overlays: super::super::overlays::OverlayManager::empty(),
         observatory: super::super::observatory::ObservatoryState::empty(),
+        qos: None,
     });
 
     tokio::time::timeout(
@@ -19078,6 +19084,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         aliases,
         overlays: super::super::overlays::OverlayManager::empty(),
         observatory: super::super::observatory::ObservatoryState::empty(),
+        qos: None,
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -19742,6 +19749,7 @@ impl ControlledWakeHarness {
             ),
             overlays: super::super::overlays::OverlayManager::empty(),
             observatory: super::super::observatory::ObservatoryState::empty(),
+            qos: None,
         });
 
         let router = super::super::router(state.clone(), &[], 65536);

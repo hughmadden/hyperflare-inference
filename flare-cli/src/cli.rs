@@ -1006,6 +1006,26 @@ pub struct OrbitRun {
     #[arg(long, help_heading = "Serving options")]
     pub no_advertise: bool,
 
+    /// Signed QoS v1 public verifier JSON file on rank zero's node; requires --qos-verifier-sha256.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "qos_verifier_sha256",
+        value_parser = qos_verifier_file,
+        help_heading = "Serving options"
+    )]
+    pub qos_verifier_file: Option<PathBuf>,
+
+    /// Expected 64-character lowercase hexadecimal SHA-256 digest of --qos-verifier-file.
+    #[arg(
+        long,
+        value_name = "HEX64",
+        requires = "qos_verifier_file",
+        value_parser = qos_verifier_sha256,
+        help_heading = "Serving options"
+    )]
+    pub qos_verifier_sha256: Option<String>,
+
     /// Favor throughput or output cadence, or bound first-token waits [default: saved group or balanced].
     #[arg(long, value_name = "MODE",
         value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
@@ -1111,6 +1131,15 @@ impl OrbitRun {
         if self.no_advertise {
             options.push("--no-advertise".into());
         }
+        if let Some(path) = &self.qos_verifier_file {
+            let path = path
+                .to_str()
+                .expect("validated UTF-8 QoS verifier file path");
+            options.push(format!("--qos-verifier-file={path}"));
+        }
+        if let Some(sha256) = &self.qos_verifier_sha256 {
+            options.push(format!("--qos-verifier-sha256={sha256}"));
+        }
         if let Some(policy) = &self.scheduler_policy {
             options.extend(["--scheduler-policy".into(), policy.clone()]);
         }
@@ -1172,6 +1201,8 @@ impl OrbitRun {
             lora_dir: self.lora_dir.clone(),
             admin_bind: self.admin_bind,
             no_advertise: self.no_advertise,
+            qos_verifier_file: self.qos_verifier_file.clone(),
+            qos_verifier_sha256: self.qos_verifier_sha256.clone(),
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
@@ -1355,6 +1386,27 @@ pub struct Run {
     /// unless server.advertise is false.
     #[arg(long, help_heading = "Serving options")]
     pub no_advertise: bool,
+
+    /// Signed QoS v1 public verifier JSON file; requires --qos-verifier-sha256.
+    /// Applies only to rank zero on a loopback listener and disables mDNS advertisement.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "qos_verifier_sha256",
+        value_parser = qos_verifier_file,
+        help_heading = "Serving options"
+    )]
+    pub qos_verifier_file: Option<PathBuf>,
+
+    /// Expected 64-character lowercase hexadecimal SHA-256 digest of --qos-verifier-file.
+    #[arg(
+        long,
+        value_name = "HEX64",
+        requires = "qos_verifier_file",
+        value_parser = qos_verifier_sha256,
+        help_heading = "Serving options"
+    )]
+    pub qos_verifier_sha256: Option<String>,
 
     /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
     /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
@@ -1934,6 +1986,29 @@ fn deployment_id(value: &str) -> Result<String, String> {
     }
 }
 
+pub(crate) fn qos_verifier_file(value: &str) -> Result<PathBuf, String> {
+    if value.trim().is_empty() {
+        return Err("QoS verifier file path must not be empty".into());
+    }
+    if value.chars().any(char::is_control) {
+        return Err("QoS verifier file path must not contain control characters".into());
+    }
+    Ok(PathBuf::from(value))
+}
+
+pub(crate) fn qos_verifier_sha256(value: &str) -> Result<String, String> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(
+            "QoS verifier SHA-256 pin must be 64 lowercase hexadecimal characters".into(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
 impl std::ops::Deref for Run {
     type Target = ServingOptions;
 
@@ -1983,6 +2058,8 @@ impl Run {
             lora_dir: None,
             admin_bind: None,
             no_advertise: false,
+            qos_verifier_file: None,
+            qos_verifier_sha256: None,
             roce_ring: false,
             roce_chain: false,
             roce_proxy: false,

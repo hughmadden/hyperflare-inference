@@ -7311,6 +7311,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
         (state, runtime, telemetry, hold_scored, hold_all)
     }
@@ -9564,6 +9565,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
 
         let app = admin_router(img_state);
@@ -9889,6 +9891,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
 
         let app = admin_router(state);
@@ -10204,6 +10207,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
             })
         };
 
@@ -10473,6 +10477,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
         let _ = base_rt.close();
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10761,6 +10766,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
                 traces: Arc::new(super::super::traces::TraceStore::default()),
+                qos: None,
             })
         };
 

@@ -83,7 +83,6 @@ impl QosRequest {
         }
     }
 
-    #[allow(dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
     pub(super) fn with_in_transit(
         grant: Grant,
         vip_slots: usize,

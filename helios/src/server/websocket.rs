@@ -235,6 +235,9 @@ async fn responses_websocket_inner(
     local_max_bytes: usize,
     timeouts: WebSocketTimeouts,
 ) -> Response {
+    if state.qos.is_some() {
+        return super::managed::unsupported_route().await;
+    }
     // Reject cross-origin browser upgrades before completing the handshake
     // regardless of API key configuration.
     if check_browser_origin_headers(headers, uri_authority, &state.allowed_origins).is_err() {
@@ -526,6 +529,7 @@ async fn handle_text_frame(
             ws_local_cache: local_cache.get(),
             admitted_at,
             ingress_ns,
+            qos: None,
         },
     )
     .await

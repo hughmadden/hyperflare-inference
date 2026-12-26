@@ -5309,7 +5309,7 @@ pub(super) fn has_valid_admin_auth(state: &HttpState, auth_header: Option<&[u8]>
         let bearer = auth_header.and_then(|value| value.strip_prefix(b"Bearer "));
         return bearer.is_some_and(|v| super::constant_time_eq(v, admin_key.as_bytes()));
     }
-    state.allow_unauthenticated_admin
+    state.qos.is_none() && state.allow_unauthenticated_admin
 }
 
 /// True when request extensions indicate a loopback peer (`127.0.0.1` / `::1`) on a
@@ -5329,11 +5329,12 @@ pub(super) fn is_admin_authorized_parts(
 /// True when `request` arrived from a loopback peer (`127.0.0.1` / `::1`) on a listener
 /// that allows admin controls AND presented valid dedicated admin credentials.
 pub(super) fn is_admin_authorized_request(state: &HttpState, request: &Request) -> bool {
-    let auth = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .map(|v| v.as_bytes());
-    is_admin_authorized_parts(state, request.extensions(), auth)
+    let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return false;
+    }
+    is_admin_authorized_parts(state, request.extensions(), first.map(|v| v.as_bytes()))
 }
 
 /// Header-map variant of [`is_admin_authorized_request`] for WebSocket upgrade handlers.
@@ -5342,8 +5343,12 @@ pub(super) fn is_admin_authorized_headers(
     extensions: &axum::http::Extensions,
     headers: &axum::http::HeaderMap,
 ) -> bool {
-    let auth = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes());
-    is_admin_authorized_parts(state, extensions, auth)
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return false;
+    }
+    is_admin_authorized_parts(state, extensions, first.map(|v| v.as_bytes()))
 }
 
 /// Tonic gRPC variant of [`is_admin_authorized_request`].
@@ -8054,6 +8059,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
 
         let app = super::super::router(state.clone(), &[], 1024 * 1024)
@@ -9030,6 +9036,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
 
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9295,6 +9302,7 @@ mod tests {
                     for rec in records.iter_mut() {
                         if rec.token_id == 2 {
                             rec.token_id = self.eos_token;
+                            rec.status = 2;
                         }
                     }
                 }
@@ -9321,6 +9329,7 @@ mod tests {
                     for rec in records.iter_mut() {
                         if rec.token_id == 2 {
                             rec.token_id = self.eos_token;
+                            rec.status = 2;
                         }
                     }
                 }
@@ -9453,6 +9462,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
 
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9990,6 +10000,7 @@ mod tests {
                     for rec in records.iter_mut() {
                         if rec.token_id == 2 {
                             rec.token_id = self.eos_token;
+                            rec.status = 2;
                         }
                     }
                 }
@@ -10016,6 +10027,7 @@ mod tests {
                     for rec in records.iter_mut() {
                         if rec.token_id == 2 {
                             rec.token_id = self.eos_token;
+                            rec.status = 2;
                         }
                     }
                 }
@@ -10189,6 +10201,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
         (state, runtime, rank0_store, upload_log, hold_frame, engram_handle)
     }
@@ -12209,6 +12222,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
             })
         };
 
@@ -12379,6 +12393,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
                 traces: Arc::clone(&base_state.traces),
+                qos: None,
             })
         };
 
@@ -12833,6 +12848,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
         });
         let app = super::super::router(state.clone(), &[], 1024 * 1024)
             .merge(admin_router(state.clone()));
