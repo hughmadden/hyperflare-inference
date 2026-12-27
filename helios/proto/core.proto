@@ -157,6 +157,11 @@ message CoreBody {
   repeated DeploymentCommitment deployments = 10;
 }
 
+// Per-rank CUDA compute capability `[major, minor]` for heterogeneous deployments.
+message RankArchitecture {
+  repeated int32 architecture = 1;
+}
+
 // One prepared deployment: one tensor-parallel topology on one hardware target.
 message DeploymentBody {
   string deployment_id = 1;
@@ -171,6 +176,8 @@ message DeploymentBody {
   repeated RankCommitment ranks = 9;
   // Preparation provenance and Ignition-owned options. Serving ignores this field.
   flare.runtime.PreparationManifest preparation = 10;
+  // Optional per-rank compute capabilities in rank order (empty retains uniform `architecture`).
+  repeated RankArchitecture rank_architectures = 11;
 }
 
 // One native rank of one deployment: placement, initialization, and execution geometry.
@@ -196,6 +203,8 @@ message RankBody {
   repeated ExternalExtentTable external_extents = 18;
   // Fixed-stride records scattered from authenticated payloads into destination allocations.
   repeated StridedInitializer strided_initializers = 19;
+  // Optional role for this rank when participating in a hub-and-spoke deployment.
+  flare.runtime.RankRole role = 20;
 }
 
 // Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.
@@ -312,6 +321,8 @@ message Engram {
   uint32 pad_token_id = 2;
   uint32 compressed_vocabulary = 3;
   repeated EngramTable tables = 4;
+  // Strictly ascending ranks that own and attach Engram tables; empty retains all ranks.
+  repeated uint32 owner_ranks = 5;
 }
 
 message EngramTable {

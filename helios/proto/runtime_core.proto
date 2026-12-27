@@ -645,11 +645,27 @@ message SpeechFrontend {
   uint32 default_max_tokens_per_input_token = 4;
   uint32 default_max_tokens_offset = 5;
 }
+enum ClusterTopology {
+  TOPOLOGY_UNSPECIFIED = 0;
+  TOPOLOGY_TENSOR_PARALLEL = 1;
+  TOPOLOGY_HUB_SPOKE = 2;
+}
+enum RankRole {
+  RANK_ROLE_UNSPECIFIED = 0;
+  RANK_ROLE_COORDINATOR = 1;
+  RANK_ROLE_COMPUTE_PEER = 2;
+}
 message Cluster {
   uint32 world = 1;
   reserved 2;
   // Names the export; hosts serving different exports refuse to join.
   string export_id = 3;
+  // Domain-agnostic cluster topology (defaults to tensor-parallel when unspecified).
+  ClusterTopology topology = 4;
+  // Compute-peer count when `topology == TOPOLOGY_HUB_SPOKE` (`world == 1 + peer_group_size`).
+  uint32 peer_group_size = 5;
+  // Optional per-rank roles ordered by rank index (length 0 or `world`).
+  repeated RankRole rank_roles = 6;
 }
 message DefaultSamplingParameters {
   optional uint64 seed = 1;
@@ -797,6 +813,8 @@ message Engram {
   uint32 pad_token_id = 2;
   uint32 compressed_vocabulary = 3;
   repeated EngramTable tables = 4;
+  // Strictly ascending ranks that own and attach Engram tables; empty retains all ranks.
+  repeated uint32 owner_ranks = 5;
 }
 message EngramTable {
   // BF16 stores raw bfloat16 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`, `global_scale == 0`).
@@ -859,6 +877,8 @@ message BundleIndex {
   RoceTransport roce = 11;
   // Absent in cores without a prepared-weight catalog. Ignored during replay.
   RebuildWeights rebuild_weights = 12;
+  // Optional role for this rank when participating in a hub-and-spoke deployment.
+  RankRole role = 13;
 }
 // A RoCEnante (b12x.comm.roce) transport whose kernels the rank's graphs launch. Its pinned region
 // and device counters are allocations restored at their recorded addresses and zeroed; the native

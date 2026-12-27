@@ -30,20 +30,17 @@ const NO_TRANSPORT: &str = "this flare build has no RoCE transport for multi-hos
 
 /// Reject unsupported serving before loading resources or sizing caches.
 pub fn require_transport() -> Result<(), Failure> {
-    if cfg!(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", feature = "roce")
-    )) {
+    if cfg!(target_os = "linux") {
         Ok(())
     } else {
         Err(NO_TRANSPORT.into())
     }
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+#[cfg(target_os = "linux")]
 pub use flare_helios::execution::roce::RoceTransport;
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+#[cfg(not(target_os = "linux"))]
 pub struct RoceTransport;
 
 /// A rank's connection to the rest of its cluster; the transport must outlive every replay.
@@ -57,11 +54,11 @@ pub struct Joined<S> {
 /// The collective transport handle bound to each rank's manifest for poll-time health checks and
 /// coordinated between-frame sequence rollover.
 pub fn collectives(transport: &Arc<RoceTransport>) -> CollectiveHandle {
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+    #[cfg(target_os = "linux")]
     {
         CollectiveHandle::new(transport.clone())
     }
-    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = transport;
         unreachable!("no transport without RoCE support")
@@ -70,7 +67,7 @@ pub fn collectives(transport: &Arc<RoceTransport>) -> CollectiveHandle {
 
 /// Open this rank's transport over the fabric every rank discovered, from their endpoint lists in
 /// rank order.
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+#[cfg(target_os = "linux")]
 fn open(
     owner: &NativeModel,
     fabric: &flare_helios::execution::roce_fabric::Fabric,
@@ -92,7 +89,7 @@ fn open(
     Ok(unsafe { RoceTransport::open(spec, &topology)? })
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+#[cfg(target_os = "linux")]
 fn connected(transport: &RoceTransport) -> String {
     let topology = transport.topology();
     format!(
@@ -104,6 +101,7 @@ fn connected(transport: &RoceTransport) -> String {
             Shape::Chain => "neighbor (experimental CPU relay chain)",
             Shape::HairpinRing => "peer (experimental hardware-hairpin ring)",
             Shape::HairpinChain => "peer (experimental hardware-hairpin chain)",
+            Shape::Star => "hub-spoke peer",
         },
         match topology.links {
             Links::All => "",
@@ -122,7 +120,7 @@ fn connected(transport: &RoceTransport) -> String {
 /// `chain`, `hairpin-ring`, or `hairpin-chain`, followed by ` switch-only` when direct cables are
 /// excluded and by ` traffic-class N` when the class is not zero. A record without a nonzero class
 /// is the one builds without a traffic class setting send.
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+#[cfg(target_os = "linux")]
 fn shape_record(routing: &Routing) -> Vec<u8> {
     let links = match routing.links {
         Links::All => "",
@@ -140,7 +138,7 @@ fn shape_record(routing: &Routing) -> Vec<u8> {
 /// switch while the partner would wait on the cable, and a queue pair's traffic class sets the
 /// switch priority of the packets it sends, so ranks with different classes would send one
 /// direction of each link losslessly and the other best effort.
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+#[cfg(target_os = "linux")]
 fn agree_shape(records: &[Vec<u8>], routing: &Routing) -> Result<(), Failure> {
     let local = shape_record(routing);
     if let Some(rank) = records.iter().position(|record| *record != local) {
@@ -222,7 +220,7 @@ pub fn rank_zero(
     progress: &StartupProgress,
     routing: Routing,
 ) -> Result<Joined<Vec<RankStream>>, Failure> {
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+    #[cfg(target_os = "linux")]
     {
         use flare_helios::execution::{rendezvous, roce_fabric};
         let mut streams = streams;
@@ -250,7 +248,7 @@ pub fn rank_zero(
             records: None,
         })
     }
-    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (owner, streams, progress, routing);
         Err(NO_TRANSPORT.into())
@@ -265,7 +263,7 @@ pub fn peer(
     progress: &StartupProgress,
     routing: Routing,
 ) -> Result<Joined<RankStream>, Failure> {
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+    #[cfg(target_os = "linux")]
     {
         use flare_helios::execution::{rendezvous, roce_fabric};
         let mut stream = stream;
@@ -307,7 +305,7 @@ pub fn peer(
             records,
         })
     }
-    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (owner, cluster, stream, progress, routing);
         Err(NO_TRANSPORT.into())
@@ -384,11 +382,7 @@ mod pool_tests {
     }
 }
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    any(target_arch = "aarch64", feature = "roce")
-))]
+#[cfg(all(test, target_os = "linux"))]
 mod routing_tests {
     use super::*;
 
@@ -457,10 +451,7 @@ mod routing_tests {
     }
 }
 
-#[cfg(all(
-    test,
-    not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))
-))]
+#[cfg(all(test, not(target_os = "linux")))]
 mod transport_tests {
     use super::*;
 

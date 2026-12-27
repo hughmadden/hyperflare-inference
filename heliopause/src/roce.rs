@@ -35,7 +35,7 @@ pub fn roce_blob_bytes() -> usize {
     ROCE_BLOB_BYTES
 }
 
-/// Compute the 17-word pinned-region layout offsets for `ignition.components.roce` (ABI 15).
+/// Compute the 17-word pinned-region layout offsets for `ignition.components.roce` (ABI 16).
 #[pyfunction]
 pub fn roce_layout(
     world: usize,
@@ -43,7 +43,7 @@ pub fn roce_layout(
     pipe_bytes: u64,
     varlen_bytes: u64,
 ) -> PyResult<Vec<u64>> {
-    roce_layout_for_abi(RoceSeqAbi::V15U64, world, slot_bytes, pipe_bytes, varlen_bytes)
+    roce_layout_for_abi(RoceSeqAbi::V16U64, world, slot_bytes, pipe_bytes, varlen_bytes)
         .map(|l| l.to_array().to_vec())
         .ok_or_else(|| {
             PyValueError::new_err(format!(
@@ -124,6 +124,10 @@ impl PyRoceProxy {
 
     fn enable_ring_open(&self) -> PyResult<()> {
         self.with_proxy(|p| p.enable_ring_open().map_err(PyRuntimeError::new_err))
+    }
+
+    fn enable_star(&self, hub_rank: usize) -> PyResult<()> {
+        self.with_proxy(|p| p.enable_star(hub_rank).map_err(PyRuntimeError::new_err))
     }
 
     fn local_blob<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {

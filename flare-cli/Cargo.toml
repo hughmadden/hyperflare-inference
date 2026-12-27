@@ -43,10 +43,10 @@ prost = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 flare-code = { path = "../flare-code", default-features = false }
-
-# DGX Spark and Grace hosts serve multi-host cores over RoCEnante, which loads libibverbs.so.1 lazily at run time.
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+# Multi-host cores use RoCEnante on Linux x86_64 and aarch64; libibverbs.so.1 loads lazily at run time.
 flare-helios = { path = "../helios", features = ["runtime-core", "server", "roce"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 # sha2 0.10 gates ARM SHA-256 instructions behind its asm feature.
 sha2 = { version = "0.10.9", features = ["asm"] }
 

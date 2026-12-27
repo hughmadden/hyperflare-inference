@@ -830,8 +830,8 @@ fn payload_rank_needs(
     verified: &payload_auth::VerifiedCore,
     cores: &[super::format::Core],
 ) -> Vec<super::RankNeeds> {
-    let architecture = verified
-        .deployment()
+    let deployment = verified.deployment();
+    let default_arch = deployment
         .map(|deployment| {
             [
                 deployment.architecture.first().copied().unwrap_or(0),
@@ -839,17 +839,39 @@ fn payload_rank_needs(
             ]
         })
         .unwrap_or_default();
+    let rank_archs: Vec<[i32; 2]> = deployment
+        .map(|d| {
+            d.rank_architectures
+                .iter()
+                .map(|ra| {
+                    [
+                        ra.architecture.first().copied().unwrap_or(0),
+                        ra.architecture.get(1).copied().unwrap_or(0),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     cores
         .iter()
-        .map(|core| crate::runtime_core::RankNeeds {
-            architecture,
-            device_bytes: core
-                .allocations
-                .iter()
-                .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
-                .map(|allocation| allocation.nbytes as u64)
-                .sum::<u64>()
-                .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
+        .enumerate()
+        .map(|(i, core)| {
+            let rank_idx = verified
+                .ranks()
+                .get(i)
+                .map(|r| r.rank as usize)
+                .unwrap_or(i);
+            let architecture = rank_archs.get(rank_idx).copied().unwrap_or(default_arch);
+            crate::runtime_core::RankNeeds {
+                architecture,
+                device_bytes: core
+                    .allocations
+                    .iter()
+                    .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
+                    .map(|allocation| allocation.nbytes as u64)
+                    .sum::<u64>()
+                    .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
+            }
         })
         .collect()
 }
@@ -2667,6 +2689,7 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
                 pad_token_id: engram.pad_token_id,
                 compressed_vocabulary: engram.compressed_vocabulary,
                 tables,
+                owner_ranks: engram.owner_ranks.clone(),
             })
         })
         .transpose()?;
@@ -4106,6 +4129,7 @@ mod payload_core_tests {
             body: pw::DeploymentBody {
                 deployment_id: id.into(),
                 architecture: vec![12, 0],
+                rank_architectures: vec![],
                 tensor_parallel: tp,
                 contract: Some(crate::runtime_core::wire::ServingContract {
                     model_contract: Some(crate::runtime_core::wire::ModelContract::default()),
@@ -4354,6 +4378,7 @@ mod payload_core_tests {
             token_map: vec![1, 2],
             pad_token_id: 0,
             compressed_vocabulary: 8,
+            owner_ranks: vec![],
             tables: vec![
                 pw::EngramTable {
                     layer: 1,
@@ -5811,6 +5836,7 @@ mod payload_core_tests {
             body: pw::DeploymentBody {
                 deployment_id: id.into(),
                 architecture: vec![12, 0],
+                rank_architectures: vec![],
                 tensor_parallel: tp,
                 contract: Some(crate::runtime_core::wire::ServingContract {
                     model_contract: Some(crate::runtime_core::wire::ModelContract::default()),
@@ -6310,6 +6336,9 @@ mod payload_core_tests {
                     cluster: Some(crate::runtime_core::wire::Cluster {
                         world: 2,
                         export_id: "exp-packed-tp2".into(),
+                        topology: 0,
+                        peer_group_size: 0,
+                        rank_roles: Vec::new(),
                     }),
                     contract: Some(crate::runtime_core::wire::ServingContract {
                         model_id: "owner/packed-tp2".into(),
@@ -6567,6 +6596,9 @@ mod payload_core_tests {
                     cluster: Some(crate::runtime_core::wire::Cluster {
                         world: 2,
                         export_id: "exp-shared-comp".into(),
+                        topology: 0,
+                        peer_group_size: 0,
+                        rank_roles: Vec::new(),
                     }),
                     contract: Some(crate::runtime_core::wire::ServingContract {
                         model_id: "multi-tensor-comp-test/model".into(),

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify native Rust RoCE proxy ABI-15 contract and Ignition RoCE runtime wiring."""
+"""Verify native Rust RoCE proxy ABI-16 contract and Ignition RoCE runtime wiring."""
 
 from __future__ import annotations
 
@@ -26,9 +26,9 @@ def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
     import flare_heliopause
     from ignition.components.roce._proxy import ABI_VERSION, Layout, load
 
-    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 15
+    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 16
     assert int(flare_heliopause.roce_blob_bytes()) == 2232
-    assert load().roce_abi_version() == 15
+    assert load().roce_abi_version() == 16
     assert load().roce_blob_bytes() == 2232
 
     for world, slot_bytes, pipe_bytes, varlen_bytes in (
@@ -62,6 +62,50 @@ def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
         Layout(1, 4096)
     with pytest.raises(ValueError, match="unsupported RoCE geometry"):
         Layout(4, 4097)
+
+
+def test_star_proxy_routes_leave_non_hub_peers_unconnected(monkeypatch):
+    from ignition.components.roce import _proxy
+
+    calls = []
+
+    class _FakeRoceProxy:
+        def __init__(self, *args):
+            calls.append(("init", args[:2]))
+
+        def enable_star(self, hub_rank):
+            calls.append(("enable_star", hub_rank))
+
+        def connect(self, blobs, flat, rails):
+            calls.append(("connect", len(blobs), flat, rails))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        _proxy,
+        "flare_heliopause",
+        SimpleNamespace(
+            roce_abi_version=lambda: 16,
+            roce_blob_bytes=lambda: 4,
+            RoceProxy=_FakeRoceProxy,
+        ),
+    )
+    proxy = _proxy.Proxy(
+        world_size=3,
+        rank=1,
+        hca_names=("hca0",),
+        gid_index=0,
+        region_ptr=4096,
+        region_bytes=8192,
+        slot_bytes=4096,
+        star=True,
+    )
+    proxy.connect([b"aaaa", b"bbbb", b"cccc"], [[(0, 0)], [], []])
+    assert ("enable_star", 0) in calls
+    assert ("connect", 12, [0, 0, 0, 0, 0, 0], 1) in calls
+    with pytest.raises(RuntimeError, match="star routes must leave non-hub peer pairs unconnected"):
+        proxy.connect([b"aaaa", b"bbbb", b"cccc"], [[(0, 0)], [], [(0, 0)]])
 
 
 def test_create_roce_runtime_forwards_per_hca_gids_and_rejects_silent_mixed_fallback(

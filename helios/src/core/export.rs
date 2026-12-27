@@ -3055,6 +3055,7 @@ mod tests {
         };
         let rank = wire::RankBody {
             rank: 0,
+            role: 0,
             deployment_id: "sm120-tp1".into(),
             context: Some(crate::runtime_core::wire::Context::default()),
             reservations: vec![],

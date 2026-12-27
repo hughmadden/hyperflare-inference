@@ -850,12 +850,33 @@ impl LoadCatalog {
         let files = &*files;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
         let engram = if let Some(catalog) = tables.as_ref() {
-            embedding_groups(cores, |local, core| {
+            let mut groups: Vec<EmbeddingGroup> = Vec::new();
+            for (local, core) in cores.iter().enumerate() {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                super::engram::decode(catalog.clone(), files, std::slice::from_ref(core), rank, world)
-            })?
+                if !catalog.owner_ranks.is_empty()
+                    && !catalog.owner_ranks.contains(&(rank as u32))
+                {
+                    continue;
+                }
+                let index = super::engram::decode(
+                    catalog.clone(),
+                    files,
+                    std::slice::from_ref(core),
+                    rank,
+                    world,
+                )?;
+                if let Some((_, ranks)) = groups
+                    .iter_mut()
+                    .find(|(existing, _)| existing.shares_delivery_with(&index))
+                {
+                    ranks.push(local);
+                } else {
+                    groups.push((index, vec![local]));
+                }
+            }
+            groups
         } else {
             Vec::new()
         };
@@ -4791,6 +4812,9 @@ mod identity_tests {
         single.cluster = Some(crate::runtime_core::protobuf::wire::Cluster {
             world: 4,
             export_id: "cluster".into(),
+            topology: 0,
+            peer_group_size: 0,
+            rank_roles: Vec::new(),
         });
         let identity = legacy_identity(&single).unwrap();
         assert_eq!(identity.tensor_parallel, 4, "single-host copy reported 1");

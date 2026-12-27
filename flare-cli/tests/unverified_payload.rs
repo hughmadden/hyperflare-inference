@@ -234,6 +234,9 @@ fn publish_configured(
                 cluster: Some(runtime_wire::Cluster {
                     world: tensor_parallel,
                     export_id: "unverified-export".into(),
+                    topology: 0,
+                    peer_group_size: 0,
+                    rank_roles: Vec::new(),
                 }),
                 ..Default::default()
             },

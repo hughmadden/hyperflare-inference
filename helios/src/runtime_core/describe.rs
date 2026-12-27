@@ -1394,6 +1394,7 @@ mod tests {
         };
         let bundle = wire::BundleIndex {
             architecture: vec![10, 3],
+            role: 0,
             allocations: vec![
                 allocation("weights", 1 << 30, Memory::Device, None),
                 allocation(

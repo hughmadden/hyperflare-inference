@@ -95,6 +95,7 @@ impl wire::RankBody {
             compressed_prepared_weights: _,
             external_extents,
             strided_initializers,
+            role: _,
         } = self;
 
         for initializer in initializers {
@@ -511,6 +512,61 @@ pub fn validate_deployment(
     if body.tensor_parallel != 0 && body.tensor_parallel != ranks {
         return Err(invalid("tensor-parallel size differs from the rank count"));
     }
+    if !body.rank_architectures.is_empty() {
+        if body.rank_architectures.len() != ranks as usize {
+            return Err(invalid(
+                "rank_architectures length must match deployment rank count",
+            ));
+        }
+        for entry in &body.rank_architectures {
+            if entry.architecture.len() != 2
+                || entry.architecture[0] <= 0
+                || entry.architecture[1] < 0
+                || entry.architecture.iter().any(|&value| value > 1024)
+            {
+                return Err(invalid(
+                    "per-rank architecture must name a compute capability",
+                ));
+            }
+        }
+    }
+    if let Some(cluster) = &body.cluster {
+        let topology = runtime::ClusterTopology::try_from(cluster.topology)
+            .map_err(|_| invalid("unknown cluster topology"))?;
+        if topology == runtime::ClusterTopology::TopologyHubSpoke {
+            let expected_world = 1u32
+                .checked_add(cluster.peer_group_size)
+                .ok_or_else(|| invalid("hub-spoke cluster world overflow"))?;
+            if cluster.peer_group_size == 0
+                || cluster.world != expected_world
+                || cluster.world != ranks
+            {
+                return Err(invalid(
+                    "hub-spoke cluster requires peer_group_size >= 1 and world == 1 + peer_group_size == ranks",
+                ));
+            }
+            if !cluster.rank_roles.is_empty() {
+                if cluster.rank_roles.len() != ranks as usize {
+                    return Err(invalid(
+                        "cluster rank_roles length must match deployment rank count",
+                    ));
+                }
+                if cluster.rank_roles[0] != runtime::RankRole::Coordinator as i32
+                    || cluster.rank_roles[1..]
+                        .iter()
+                        .any(|&r| r != runtime::RankRole::ComputePeer as i32)
+                {
+                    return Err(invalid(
+                        "hub-spoke cluster rank_roles must assign coordinator to rank 0 and compute peer to all other ranks",
+                    ));
+                }
+            }
+        } else if !cluster.rank_roles.is_empty() && cluster.rank_roles.len() != ranks as usize {
+            return Err(invalid(
+                "cluster rank_roles length must match deployment rank count",
+            ));
+        }
+    }
     for (position, commitment) in body.ranks.iter().enumerate() {
         if commitment.rank as usize != position {
             return Err(invalid("rank commitments must be ordered from zero"));
@@ -576,6 +632,20 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
             return Err(invalid("engram token map is outside the compressed vocabulary"));
         }
     }
+    let owner_ranks: Vec<u32> = if engram.owner_ranks.is_empty() {
+        (0..ranks).collect()
+    } else {
+        let mut prev: Option<u32> = None;
+        for &rank in &engram.owner_ranks {
+            if rank >= ranks || prev.is_some_and(|p| rank <= p) {
+                return Err(invalid(
+                    "engram owner_ranks must be strictly ascending valid rank indices",
+                ));
+            }
+            prev = Some(rank);
+        }
+        engram.owner_ranks.clone()
+    };
     let roles = [wire::PayloadRole::Weights, wire::PayloadRole::TunedWeights];
     for table in &engram.tables {
         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
@@ -693,24 +763,42 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                     "partitioned engram table requires GPU request delivery",
                 ));
             }
-            if ranks == 0 || table.shards.len() < ranks as usize {
+            if ranks == 0 || table.shards.len() < owner_ranks.len() {
                 return Err(invalid(
-                    "engram partitions must cover every deployment rank",
+                    "engram partitions must cover every owning deployment rank",
                 ));
             }
             let mut end = 0u64;
-            let mut current_rank: Option<u32> = None;
+            let mut owner_pos: Option<usize> = None;
             for shard in &table.shards {
-                let rank_ok = match current_rank {
-                    None => shard.rank == 0,
-                    Some(prev) => shard.rank == prev || shard.rank == prev + 1,
+                let next_pos = match owner_pos {
+                    None => {
+                        if shard.rank != owner_ranks[0] {
+                            return Err(invalid(
+                                "engram partitions must cover table rows in rank order",
+                            ));
+                        }
+                        0
+                    }
+                    Some(pos) if shard.rank == owner_ranks[pos] => pos,
+                    Some(pos)
+                        if pos + 1 < owner_ranks.len()
+                            && shard.rank == owner_ranks[pos + 1] =>
+                    {
+                        pos + 1
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                            "engram partitions must cover table rows in rank order",
+                        ));
+                    }
                 };
-                if !rank_ok || shard.rank >= ranks || shard.first_row != end || shard.rows == 0 {
+                if shard.rank >= ranks || shard.first_row != end || shard.rows == 0 {
                     return Err(invalid(
                         "engram partitions must cover table rows in rank order",
                     ));
                 }
-                current_rank = Some(shard.rank);
+                owner_pos = Some(next_pos);
                 end = end
                     .checked_add(shard.rows)
                     .ok_or_else(|| invalid("engram partition overflow"))?;
@@ -735,9 +823,9 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                     catalog.check_use(scales, &roles)?;
                 }
             }
-            if current_rank != Some(ranks - 1) {
+            if owner_pos != Some(owner_ranks.len() - 1) {
                 return Err(invalid(
-                    "engram partitions must cover every deployment rank",
+                    "engram partitions must cover every owning deployment rank",
                 ));
             }
             if end != table.rows {
@@ -2643,6 +2731,7 @@ mod tests {
             token_map: vec![],
             pad_token_id: 1,
             compressed_vocabulary: 248320,
+            owner_ranks: vec![],
             tables: vec![table.clone()],
         };
         assert!(validate_engram(&engram, 1, &catalog).is_ok());
@@ -2710,6 +2799,7 @@ mod tests {
             token_map: vec![],
             pad_token_id: 0,
             compressed_vocabulary: rows as u32,
+            owner_ranks: vec![],
             tables: vec![table],
         };
         assert!(validate_engram(&engram, 1, &catalog).is_ok());
@@ -2836,6 +2926,7 @@ mod tests {
             token_map: vec![],
             pad_token_id: 248044,
             compressed_vocabulary: 248320,
+            owner_ranks: vec![],
             tables: vec![table],
         };
         assert!(validate_engram(&engram, 1, &catalog).is_ok());
@@ -3795,6 +3886,7 @@ mod tests {
             compressed_vocabulary: rows as u32,
             pad_token_id: 0,
             token_map: Vec::new(),
+            owner_ranks: vec![],
             tables: vec![wire::EngramTable {
                 layer: 0,
                 rows,
@@ -4288,5 +4380,128 @@ mod kani_proofs {
         let members = [(base, 4u64), (base + 4, 4u64), (base + 8, 4u64)];
         let got = collapse_periodic_cluster(&members, 0, repeat_count, 16, Some(repeat_count * 16));
         assert_eq!(got, Some((3, base, (repeat_count - 1) * 16 + 12)));
+    }
+}
+
+#[cfg(test)]
+mod hub_spoke_tests {
+    use super::*;
+
+    fn sample_hub_spoke_deployment() -> (wire::CoreBody, wire::DeploymentBody, Catalog) {
+        let core = wire::CoreBody {
+            format_version: FORMAT_VERSION,
+            sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+            ..Default::default()
+        };
+        let engram_w_id = vec![0x11u8; 32];
+        let engram_s_id = vec![0x22u8; 32];
+        let dep = wire::DeploymentBody {
+            deployment_id: "hub-spoke-test".into(),
+            architecture: vec![12, 0],
+            rank_architectures: vec![
+                wire::RankArchitecture { architecture: vec![12, 0] },
+                wire::RankArchitecture { architecture: vec![12, 1] },
+                wire::RankArchitecture { architecture: vec![12, 1] },
+            ],
+            tensor_parallel: 3,
+            contract: Some(runtime::ServingContract::default()),
+            cluster: Some(runtime::Cluster {
+                world: 3,
+                export_id: "exp-1".into(),
+                topology: runtime::ClusterTopology::TopologyHubSpoke as i32,
+                peer_group_size: 2,
+                rank_roles: vec![
+                    runtime::RankRole::Coordinator as i32,
+                    runtime::RankRole::ComputePeer as i32,
+                    runtime::RankRole::ComputePeer as i32,
+                ],
+            }),
+            engram: Some(wire::Engram {
+                token_map: vec![0, 1],
+                pad_token_id: 0,
+                compressed_vocabulary: 2,
+                owner_ranks: vec![0],
+                tables: vec![wire::EngramTable {
+                    layer: 1,
+                    rows: 4,
+                    embedding_width: 256,
+                    scale_block: 32,
+                    encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                    weight_buffer: "w".into(),
+                    scale_buffer: "s".into(),
+                    hash_buffer: "h".into(),
+                    ready_event: "e".into(),
+                    request_buffer: "r".into(),
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::XorModulo as i32,
+                        ..Default::default()
+                    }),
+                    shards: vec![wire::EngramTableShard {
+                        rank: 0,
+                        first_row: 0,
+                        rows: 4,
+                        weights: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: engram_w_id.clone(),
+                                offset: 0,
+                                nbytes: 1024,
+                            }),
+                            role: wire::PayloadRole::Weights as i32,
+                        }),
+                        scales: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: engram_s_id.clone(),
+                                offset: 0,
+                                nbytes: 32,
+                            }),
+                            role: wire::PayloadRole::TunedWeights as i32,
+                        }),
+                    }],
+                    ..Default::default()
+                }],
+            }),
+            payloads: vec![
+                wire::PayloadDescriptor { id: engram_w_id, nbytes: 1024 },
+                wire::PayloadDescriptor { id: engram_s_id, nbytes: 32 },
+            ],
+            ranks: (0..3)
+                .map(|r| wire::RankCommitment {
+                    rank: r,
+                    body_digest: vec![r as u8; 32],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        (core, dep, Catalog::new())
+    }
+
+    #[test]
+    fn validates_hub_spoke_deployment_and_owner_ranks() {
+        let (core, dep, mut catalog) = sample_hub_spoke_deployment();
+        assert_eq!(validate_deployment(&core, &dep, &mut catalog).unwrap(), 3);
+
+        // Wrong peer_group_size fails closed.
+        let mut bad_peer = dep.clone();
+        bad_peer.cluster.as_mut().unwrap().peer_group_size = 1;
+        assert!(validate_deployment(&core, &bad_peer, &mut Catalog::new()).is_err());
+
+        // Wrong rank_roles ordering fails closed.
+        let mut bad_role = dep.clone();
+        bad_role.cluster.as_mut().unwrap().rank_roles = vec![
+            runtime::RankRole::ComputePeer as i32,
+            runtime::RankRole::Coordinator as i32,
+            runtime::RankRole::ComputePeer as i32,
+        ];
+        assert!(validate_deployment(&core, &bad_role, &mut Catalog::new()).is_err());
+
+        // Mismatched rank_architectures length fails closed.
+        let mut bad_arch = dep.clone();
+        bad_arch.rank_architectures.pop();
+        assert!(validate_deployment(&core, &bad_arch, &mut Catalog::new()).is_err());
+
+        // Non-ascending owner_ranks fails closed.
+        let mut bad_owner = dep;
+        bad_owner.engram.as_mut().unwrap().owner_ranks = vec![1, 0];
+        assert!(validate_deployment(&core, &bad_owner, &mut Catalog::new()).is_err());
     }
 }

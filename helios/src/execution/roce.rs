@@ -25,8 +25,8 @@ use super::roce_proxy::{
 use crate::runtime_core::RoceSpec;
 use crate::{ExecutionError, Failure, Result};
 
-/// The highest proxy ABI compiled into this runtime (`15`); legacy 32-bit cores at
-/// ABIs 9, 10, 11, and 14 are also supported via `RoceSeqAbi::V14U32`.
+/// The highest proxy ABI compiled into this runtime (`16`); legacy cores at
+/// ABIs 9, 10, 11, 14 (`RoceSeqAbi::V14U32`) and 15 (`RoceSeqAbi::V15U64`) are also supported.
 pub const PROXY_ABI: u32 = ROCE_ABI_VERSION;
 /// Default between-frame sequence rollover threshold for legacy 32-bit sequence transports
 /// (proxy ABIs 9–14): half of `i32::MAX`, leaving over one billion collectives of headroom.
@@ -100,7 +100,7 @@ impl RoceTransport {
         // not accepted.
         let Some(seq_abi) = RoceSeqAbi::from_core_abi(spec.proxy_abi) else {
             return Err(failure(format!(
-                "core RoCE kernels use proxy ABI {}, this runtime supports 9, 10, 11, 14, and {PROXY_ABI}",
+                "core RoCE kernels use proxy ABI {}, this runtime supports 9, 10, 11, 14, 15, and {PROXY_ABI}",
                 spec.proxy_abi
             )));
         };
@@ -233,6 +233,7 @@ impl RoceTransport {
         }
         let setup_res = match topology.shape {
             Shape::Mesh => Ok(()),
+            Shape::Star => proxy.enable_star(0),
             Shape::HairpinRing | Shape::HairpinChain => {
                 let transit = hairpin_transit_mask(topology, spec.rank);
                 proxy.set_hairpin_peers(&transit)
@@ -388,7 +389,7 @@ unsafe fn check_control(seq_abi: RoceSeqAbi, rank: usize, control: *const u8) ->
                 .load(Ordering::Relaxed);
             (seq, peer, hca, kind)
         },
-        RoceSeqAbi::V15U64 => unsafe {
+        RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => unsafe {
             let seq = (&*(control.add(CTRL15_ERROR) as *const AtomicU64)).load(Ordering::Acquire);
             let peer =
                 (&*(control.add(CTRL15_ERROR_PEER) as *const AtomicU32)).load(Ordering::Relaxed);
@@ -472,7 +473,11 @@ mod tests {
     #[test]
     fn native_proxy_abi_matches_core_contract() {
         assert_eq!(ROCE_ABI_VERSION, PROXY_ABI);
-        assert_eq!(PROXY_ABI, 15);
+        assert_eq!(PROXY_ABI, 16);
+        assert_eq!(
+            super::super::roce_proxy::ROCE_ABI_VERSION_V15,
+            15
+        );
         assert_eq!(ROCE_ABI_VERSION_V14, 14);
     }
 
@@ -481,8 +486,8 @@ mod tests {
         let (region14, spec14, topology) = specification_for_abi(14);
         let (region15, spec15, _) = specification_for_abi(15);
 
-        for abi in [8, 9, 10, 11, 12, 13, 14, 15, 16] {
-            let (base_region, mut spec) = if abi == 15 {
+        for abi in [8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
+            let (base_region, mut spec) = if matches!(abi, 15 | 16) {
                 (&region15, spec15.clone())
             } else {
                 (&region14, spec14.clone())
@@ -494,7 +499,7 @@ mod tests {
                 .expect("invalid layout must fail")
                 .to_string();
             assert!(
-                error.contains(if matches!(abi, 9 | 10 | 11 | 14 | 15) {
+                error.contains(if matches!(abi, 9 | 10 | 11 | 14 | 15 | 16) {
                     "region differs"
                 } else {
                     "proxy ABI"

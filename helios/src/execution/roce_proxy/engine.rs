@@ -24,8 +24,9 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use super::super::roce_fabric::MAX_DECODED_ENDPOINTS;
 use super::abi::{
-    CREDIT_AG, CREDIT_RS, HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_ONESHOT,
-    KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS,
+    CREDIT_AG, CREDIT_RS, CTRL16_HUB_RANK, CTRL16_PEER_NBYTES, CTRL16_PEER_OFFSET,
+    HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_HUB_SPOKE_GATHER, KIND_HUB_SPOKE_SCATTER,
+    KIND_ONESHOT, KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS,
     RING_CHUNK_BYTES, RING_COMPLETION, RING_WINDOW, RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE,
     ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_MAX_HCAS,
     ROCE_MAX_LANES, ROCE_MAX_PEERS, ROCE_MAX_RAILS, ROCE_RELAY_OPS, ROCE_RESERVE_OPS,
@@ -252,6 +253,7 @@ struct ProxyCore<B: VerbsBackend> {
     relay_to: [i8; ROCE_MAX_PEERS],
     hairpin_pacing: bool,
     hairpin_peer: [bool; ROCE_MAX_PEERS],
+    star_hub: Option<usize>,
     #[cfg(test)]
     idle_probe: Option<Arc<IdleProbe>>,
 }
@@ -301,7 +303,9 @@ impl<B: VerbsBackend> ProxyCore<B> {
     fn load_ctrl_word(&self, byte_off: usize) -> u64 {
         match self.seq_abi {
             RoceSeqAbi::V14U32 => self.ctrl_u32_at_byte(byte_off).load(Ordering::Acquire) as u64,
-            RoceSeqAbi::V15U64 => self.ctrl_u64_at_byte(byte_off).load(Ordering::Acquire),
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => {
+                self.ctrl_u64_at_byte(byte_off).load(Ordering::Acquire)
+            }
         }
     }
 
@@ -327,7 +331,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             RoceSeqAbi::V14U32 => self
                 .ctrl_u32_at_byte(byte_off)
                 .store(seq as u32, Ordering::Release),
-            RoceSeqAbi::V15U64 => self
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => self
                 .ctrl_u64_at_byte(byte_off)
                 .store(seq, Ordering::Release),
         }
@@ -457,7 +461,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 unsafe { &*(self.region.add(byte_offset as usize) as *const AtomicU32) }
                     .load(Ordering::Acquire) as u64
             }
-            RoceSeqAbi::V15U64 => {
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => {
                 debug_assert!(byte_offset % 8 == 0 && (byte_offset as usize) + 8 <= self.region_bytes);
                 unsafe { &*(self.region.add(byte_offset as usize) as *const AtomicU64) }
                     .load(Ordering::Acquire)
@@ -469,7 +473,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
     fn seq_reached(&self, observed: u64, target: u64) -> bool {
         match self.seq_abi {
             RoceSeqAbi::V14U32 => ((observed as u32).wrapping_sub(target as u32) as i32) >= 0,
-            RoceSeqAbi::V15U64 => (observed.wrapping_sub(target) as i64) >= 0,
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => (observed.wrapping_sub(target) as i64) >= 0,
         }
     }
 
@@ -841,7 +845,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         let flag_val_u64 = d.flag_value;
         let (flag_local_addr, flag_len) = match self.seq_abi {
             RoceSeqAbi::V14U32 => ((&flag_val_u32 as *const u32) as u64, 4u32),
-            RoceSeqAbi::V15U64 => ((&flag_val_u64 as *const u64) as u64, 8u32),
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => ((&flag_val_u64 as *const u64) as u64, 8u32),
         };
         let res = if let Some(fr) = flag_range {
             let flag_rkey = self.remote_rkey_for(target, rail, fr);
@@ -1075,7 +1079,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         let seq_u64 = seq;
         let (flag_local_addr, flag_len) = match self.seq_abi {
             RoceSeqAbi::V14U32 => ((&seq_u32 as *const u32) as u64, 4u32),
-            RoceSeqAbi::V15U64 => ((&seq_u64 as *const u64) as u64, 8u32),
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => ((&seq_u64 as *const u64) as u64, 8u32),
         };
         let flag_remote_addr = self.remote_addr(p, flag_off + (k as u64) * ROCE_FLAG_STRIDE);
         let flag_op = RdmaWriteOp {
@@ -1283,6 +1287,125 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn star_linked(&self, peer: usize) -> bool {
+        match self.star_hub {
+            None => true,
+            Some(hub) => peer != self.rank && (self.rank == hub || peer == hub),
+        }
+    }
+
+    #[inline]
+    fn load_peer_offset(&self, slot: usize, peer: usize) -> u64 {
+        self.ctrl_u64_at_byte(CTRL16_PEER_OFFSET + (slot * ROCE_MAX_PEERS + peer) * 8)
+            .load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn load_peer_nbytes(&self, slot: usize, peer: usize) -> u32 {
+        self.ctrl_u32_at_byte(CTRL16_PEER_NBYTES + (slot * ROCE_MAX_PEERS + peer) * 4)
+            .load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn load_hub_rank(&self) -> usize {
+        self.ctrl_u32_at_byte(CTRL16_HUB_RANK)
+            .load(Ordering::Relaxed) as usize
+    }
+
+    fn validate_hub_spoke_header(&self, op_name: &str) -> Result<usize, ()> {
+        if self.seq_abi != RoceSeqAbi::V16U64 {
+            self.status.set_error(format!(
+                "{op_name} requires RoCE proxy ABI 16, got {}",
+                self.seq_abi.wire_abi()
+            ));
+            return Err(());
+        }
+        let hub = self.load_hub_rank();
+        if hub >= self.world {
+            self.status.set_error(format!(
+                "{op_name} hub rank {hub} out of range for world {}",
+                self.world
+            ));
+            return Err(());
+        }
+        if let Some(expected_hub) = self.star_hub
+            && hub != expected_hub
+        {
+            self.status.set_error(format!(
+                "{op_name} hub rank {hub} differs from configured star hub {expected_hub}"
+            ));
+            return Err(());
+        }
+        Ok(hub)
+    }
+
+    fn post_hub_spoke_slice(
+        &mut self,
+        seq: u64,
+        slot: usize,
+        peer: usize,
+        src_rank: usize,
+        op_name: &str,
+    ) -> Result<(), ()> {
+        let peer_off = self.load_peer_offset(slot, peer);
+        let nbytes = self.load_peer_nbytes(slot, peer);
+        let end = peer_off.checked_add(u64::from(nbytes));
+        if nbytes % 16 != 0 || peer_off % 16 != 0 || end.is_none_or(|e| e > self.slot_bytes) {
+            self.status.set_error(format!(
+                "{op_name} slice out of bounds for peer {peer}: offset={peer_off}, nbytes={nbytes}, slot_bytes={}",
+                self.slot_bytes
+            ));
+            return Err(());
+        }
+        let slot_u64 = slot as u64;
+        let send = unsafe {
+            self.region
+                .add((self.send_off + slot_u64 * self.slot_bytes + peer_off) as usize)
+        };
+        let remote_off = self.recv_off
+            + ((src_rank as u64) * (ROCE_SLOTS as u64) + slot_u64) * self.slot_bytes
+            + peer_off;
+        let flag_off = self.flag_off
+            + ((src_rank as u64) * (ROCE_SLOTS as u64) + slot_u64)
+                * (self.n_rail as u64)
+                * ROCE_FLAG_STRIDE;
+        // Always post the inline sequence flag even when `nbytes == 0` so idle compute peers
+        // never deadlock waiting for `seq`.
+        self.post_striped(
+            peer,
+            send,
+            remote_off,
+            nbytes / 16,
+            flag_off,
+            seq,
+            0,
+            RemoteRange::Recv,
+        )
+    }
+
+    fn post_hub_spoke_scatter(&mut self, seq: u64, slot: usize) -> Result<(), ()> {
+        let hub = self.validate_hub_spoke_header("KIND_HUB_SPOKE_SCATTER")?;
+        if self.rank != hub {
+            return Ok(());
+        }
+        for peer in 0..self.world {
+            if peer == hub {
+                continue;
+            }
+            self.post_hub_spoke_slice(seq, slot, peer, hub, "KIND_HUB_SPOKE_SCATTER")?;
+        }
+        Ok(())
+    }
+
+    fn post_hub_spoke_gather(&mut self, seq: u64, slot: usize) -> Result<(), ()> {
+        let hub = self.validate_hub_spoke_header("KIND_HUB_SPOKE_GATHER")?;
+        if self.rank == hub {
+            return Ok(());
+        }
+        self.post_hub_spoke_slice(seq, slot, hub, self.rank, "KIND_HUB_SPOKE_GATHER")
     }
 
     fn post_op(&mut self, seq: u64, nbytes: u32) -> Result<(), ()> {
@@ -1552,7 +1675,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         let seq_u64 = seq;
         let (credit_local_addr, credit_len) = match self.seq_abi {
             RoceSeqAbi::V14U32 => ((&seq_u32 as *const u32) as u64, 4u32),
-            RoceSeqAbi::V15U64 => ((&seq_u64 as *const u64) as u64, 8u32),
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => ((&seq_u64 as *const u64) as u64, 8u32),
         };
         for step in 1..self.world {
             let p = (self.rank + step) % self.world;
@@ -2157,11 +2280,13 @@ impl<B: VerbsBackend> ProxyCore<B> {
                                     seq as u32,
                                     deadline,
                                 ),
-                                RoceSeqAbi::V15U64 => host_wait::wait_change_wfet_u64(
-                                    self.ctrl_u64_at_byte(offset).as_ptr(),
-                                    seq,
-                                    deadline,
-                                ),
+                                RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => {
+                                    host_wait::wait_change_wfet_u64(
+                                        self.ctrl_u64_at_byte(offset).as_ptr(),
+                                        seq,
+                                        deadline,
+                                    )
+                                }
                             }
                         };
                     }
@@ -2187,6 +2312,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 let kind = self.load_slot_kind(slot);
                 let res = if kind == KIND_ONESHOT {
                     self.post_op(s, nbytes)
+                } else if kind == KIND_HUB_SPOKE_SCATTER {
+                    self.post_hub_spoke_scatter(s, slot)
+                } else if kind == KIND_HUB_SPOKE_GATHER {
+                    self.post_hub_spoke_gather(s, slot)
                 } else if kind == KIND_RING2_STEP1 {
                     self.post_ring2_step(s, nbytes, 0)
                 } else if kind == KIND_RING2_STEP2 {
@@ -2372,6 +2501,8 @@ impl RoceProxy<LiveVerbs> {
     ///
     /// # Safety
     /// Same as `create_with_gids_and_abi`.
+    /// Create a production RoCE proxy over lazily `dlopen`'d `libibverbs.so.1`
+    /// using the default ABI (`RoceSeqAbi::V16U64`).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn create_with_gids(
         world: usize,
@@ -2388,7 +2519,7 @@ impl RoceProxy<LiveVerbs> {
     ) -> Result<Self, String> {
         unsafe {
             Self::create_with_gids_and_abi(
-                RoceSeqAbi::V15U64,
+                RoceSeqAbi::V16U64,
                 world,
                 rank,
                 hca_names,
@@ -2586,6 +2717,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
             relay_to: [-1; ROCE_MAX_PEERS],
             hairpin_pacing: false,
             hairpin_peer: [false; ROCE_MAX_PEERS],
+            star_hub: None,
             #[cfg(test)]
             idle_probe: None,
         });
@@ -2838,6 +2970,30 @@ impl<B: VerbsBackend> RoceProxy<B> {
         self.enable_ring_mode(true)
     }
 
+    pub fn enable_star(&self, hub_rank: usize) -> Result<(), String> {
+        self.with_idle_mut(|c| {
+            if !(2..=ROCE_MAX_PEERS).contains(&c.world)
+                || hub_rank >= c.world
+                || c.started
+                || c.n_rail != 0
+                || c.ring.is_some()
+                || c.hairpin_pacing
+            {
+                return Err(
+                    "star topology requires 2..16 ranks with valid hub rank before connect".into(),
+                );
+            }
+            c.star_hub = Some(hub_rank);
+            let peers = if c.rank == hub_rank {
+                (c.world - 1) as u64
+            } else {
+                1
+            };
+            self.ring_peer_count.store(peers, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
     pub fn local_blob(&self) -> Result<[u8; ROCE_BLOB_BYTES], String> {
         self.with_idle_mut(|c| {
             let mut blob = RoceBlob {
@@ -2981,7 +3137,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 all.push(blob);
             }
             for p in 0..c.world {
-                if p == c.rank || c.ring_relayed(p) {
+                if p == c.rank || c.ring_relayed(p) || !c.star_linked(p) {
                     continue;
                 }
                 for k in 0..n_rail {
@@ -3063,7 +3219,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 }
             }
             for p in 0..c.world {
-                if p == c.rank || c.ring_relayed(p) {
+                if p == c.rank || c.ring_relayed(p) || !c.star_linked(p) {
                     continue;
                 }
                 c.peer_addr[p] = all[p].region_addr;

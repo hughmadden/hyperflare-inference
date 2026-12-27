@@ -2457,7 +2457,7 @@ impl Agent {
         if let Some(roce) = self.roce_transport_override {
             return roce;
         }
-        cfg!(feature = "roce")
+        cfg!(target_os = "linux")
     }
 
     pub fn hello(&self) -> Result<Hello, Failure> {
@@ -7032,7 +7032,7 @@ pub mod tests {
             os: Some(std::env::consts::OS.to_owned()),
             arch: Some(std::env::consts::ARCH.to_owned()),
             instance_id: None,
-            roce_transport: cfg!(feature = "roce"),
+            roce_transport: cfg!(target_os = "linux"),
         }
     }
 
@@ -9393,6 +9393,9 @@ exit 0
                         cluster: export_id.map(|id| flare_helios::runtime_core::wire::Cluster {
                             world: tp,
                             export_id: id.into(),
+                            topology: 0,
+                            peer_group_size: 0,
+                            rank_roles: Vec::new(),
                         }),
                         ..Default::default()
                     },
@@ -12041,6 +12044,9 @@ exit 0
                     cluster: Some(flare_helios::runtime_core::wire::Cluster {
                         world: 2,
                         export_id: "exp-same-tp".into(),
+                        topology: 0,
+                        peer_group_size: 0,
+                        rank_roles: Vec::new(),
                     }),
                     contract: Some(flare_helios::runtime_core::wire::ServingContract {
                         model_id: "owner/same-tp".into(),
@@ -12652,6 +12658,9 @@ exit 0
                     cluster: Some(flare_helios::runtime_core::wire::Cluster {
                         world: 2,
                         export_id: "exp-packed-same-tp".into(),
+                        topology: 0,
+                        peer_group_size: 0,
+                        rank_roles: Vec::new(),
                     }),
                     contract: Some(flare_helios::runtime_core::wire::ServingContract {
                         model_id: "owner/packed-same-tp".into(),

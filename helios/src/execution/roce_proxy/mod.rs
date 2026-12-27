@@ -17,9 +17,9 @@ pub mod verbs;
 mod tests;
 
 pub use abi::{
-    ROCE_ABI_VERSION, ROCE_ABI_VERSION_V14, ROCE_BLOB_BYTES, ROCE_CTRL_BYTES, ROCE_CTRL_BYTES_V14,
-    ROCE_CTRL_BYTES_V15, ROCE_DEFAULT_LANES, RoceBlob, RoceLayout, RoceSeqAbi,
-    roce_layout_for_abi,
+    ROCE_ABI_VERSION, ROCE_ABI_VERSION_V14, ROCE_ABI_VERSION_V15, ROCE_BLOB_BYTES,
+    ROCE_CTRL_BYTES, ROCE_CTRL_BYTES_V14, ROCE_CTRL_BYTES_V15, ROCE_DEFAULT_LANES, RoceBlob,
+    RoceLayout, RoceSeqAbi, roce_layout_for_abi,
 };
 #[cfg(feature = "roce")]
 pub use engine::RoceProxy;

@@ -110,8 +110,12 @@ pub struct DeploymentCapabilities {
     pub deployment_id: String,
     pub hardware_identity: String,
     pub architecture: [i32; 2],
+    pub rank_architectures: Vec<[i32; 2]>,
     pub tensor_parallel: u32,
     pub cluster_world: Option<u32>,
+    pub cluster_topology: i32,
+    pub peer_group_size: u32,
+    pub engram_owner_ranks: Vec<u32>,
     pub has_device_pool: bool,
     pub has_async_transfers: bool,
     pub has_external_extents: bool,
@@ -205,6 +209,21 @@ impl DeploymentCapabilities {
             return Err(invalid("deployment architecture must specify [major, minor]"));
         }
         let architecture = [deployment.architecture[0], deployment.architecture[1]];
+        let rank_architectures: Vec<[i32; 2]> = if deployment.rank_architectures.is_empty() {
+            Vec::new()
+        } else {
+            deployment
+                .rank_architectures
+                .iter()
+                .map(|ra| {
+                    if ra.architecture.len() != 2 {
+                        Err(invalid("per-rank architecture must specify [major, minor]"))
+                    } else {
+                        Ok([ra.architecture[0], ra.architecture[1]])
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let contract = deployment.contract.as_ref();
         let model_contract = contract.and_then(|c| c.model_contract.as_ref());
         let diffusion_only =
@@ -645,8 +664,16 @@ impl DeploymentCapabilities {
             deployment_id: deployment.deployment_id.clone(),
             hardware_identity: hardware_identity.to_owned(),
             architecture,
+            rank_architectures,
             tensor_parallel,
             cluster_world: deployment.cluster.as_ref().map(|c| c.world),
+            cluster_topology: deployment.cluster.as_ref().map_or(0, |c| c.topology),
+            peer_group_size: deployment.cluster.as_ref().map_or(0, |c| c.peer_group_size),
+            engram_owner_ranks: deployment
+                .engram
+                .as_ref()
+                .map(|e| e.owner_ranks.clone())
+                .unwrap_or_default(),
             has_device_pool,
             has_async_transfers,
             has_external_extents,
@@ -1356,15 +1383,23 @@ fn extract_engram_profile(
                 .shared_scale_bytes
                 .checked_add(unpartitioned_scale)
                 .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
-            if let Some(first_rank) = ranks.first() {
+            let first_owner = ranks
+                .iter()
+                .find(|r| catalog.owner_ranks.is_empty() || catalog.owner_ranks.contains(&r.rank));
+            if let Some(first_rank) = first_owner {
                 let heads = rank_engram_heads(first_rank, table);
                 let full_heads = table_full_heads(table);
                 let per_rank = full_heads > 0 && heads < full_heads;
                 if per_rank {
                     // Unpartitioned compact tables (`per_rank = true`, `table_heads < full_heads`)
-                    // share resident weight/scale storage across local ranks but allocate one
-                    // staging buffer and advisory prefetch queue lane per participating local rank.
+                    // share resident weight/scale storage across participating ranks but allocate one
+                    // staging buffer and advisory prefetch queue lane per participating rank.
                     for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+                        if !catalog.owner_ranks.is_empty()
+                            && !catalog.owner_ranks.contains(&rank.rank)
+                        {
+                            continue;
+                        }
                         let rank_heads = rank_engram_heads(rank, table);
                         let staging = table_staging_bytes(
                             weight_row_bytes,
@@ -1410,6 +1445,9 @@ fn extract_engram_profile(
             }
         } else {
             for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+                if !catalog.owner_ranks.is_empty() && !catalog.owner_ranks.contains(&rank.rank) {
+                    continue;
+                }
                 let (rank_weight, rank_scale) = if table.shards.is_empty() {
                     (unpartitioned_weight, unpartitioned_scale)
                 } else {
@@ -2880,8 +2918,12 @@ mod tests {
             deployment_id: "gb202-tp1-fixed".into(),
             hardware_identity: "gb202".into(),
             architecture: [12, 0],
+            rank_architectures: Vec::new(),
             tensor_parallel: 1,
             cluster_world: None,
+            cluster_topology: 0,
+            peer_group_size: 0,
+            engram_owner_ranks: Vec::new(),
             has_device_pool: false,
             has_async_transfers: false,
             has_external_extents: false,
@@ -2936,8 +2978,12 @@ mod tests {
             deployment_id: "gb202-tp1-pooled".into(),
             hardware_identity: "gb202".into(),
             architecture: [12, 0],
+            rank_architectures: Vec::new(),
             tensor_parallel: 1,
             cluster_world: None,
+            cluster_topology: 0,
+            peer_group_size: 0,
+            engram_owner_ranks: Vec::new(),
             has_device_pool: true,
             has_async_transfers: true,
             has_external_extents: true,
@@ -5145,6 +5191,9 @@ mod tests {
                 cluster: Some(rwire::Cluster {
                     world: 2,
                     export_id: "exp".into(),
+                    topology: 0,
+                    peer_group_size: 0,
+                    rank_roles: Vec::new(),
                 }),
                 contract: Some(rwire::ServingContract {
                     max_sequence_tokens: 131_072,
@@ -5157,6 +5206,7 @@ mod tests {
                     compressed_vocabulary: 1024,
                     pad_token_id: 0,
                     token_map: vec![],
+                    owner_ranks: vec![],
                     tables: vec![table],
                 }),
                 ..Default::default()

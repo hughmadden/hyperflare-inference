@@ -25,40 +25,42 @@ pub(super) fn spans(
         .as_ref()
         .map_or(index.ranks.len(), |c| c.world as usize);
     let mut result = Vec::new();
-    for table in index.engram.iter().flat_map(|e| &e.tables) {
-        // Legacy pre-encoding `ModelIndex` fixtures leave `encoding == 0` with two planes.
-        let encoding = if table.encoding == wire::engram_table::Encoding::Unspecified as i32 {
-            wire::engram_table::Encoding::Fp8E4m3E8m0 as i32
-        } else {
-            table.encoding
-        };
-        let has_scales = crate::core::schema::engram_encoding_has_scales(encoding)?;
-        validate_shards(table, world, has_scales)?;
-        if table.shards.is_empty() {
-            result.push((
-                None,
-                table
-                    .weights
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing table plane"))?,
-            ));
-            if let Some(scales) = crate::core::schema::engram_scales(encoding, &table.scales)? {
-                result.push((None, scales));
-            }
-        } else {
-            for shard in &table.shards {
-                if selected.is_none_or(|rank| rank == shard.rank as usize) {
-                    result.push((
-                        Some(shard.rank as usize),
-                        shard
-                            .weights
-                            .as_ref()
-                            .ok_or_else(|| invalid("missing table partition plane"))?,
-                    ));
-                    if let Some(scales) =
-                        crate::core::schema::engram_scales(encoding, &shard.scales)?
-                    {
-                        result.push((Some(shard.rank as usize), scales));
+    for engram in index.engram.iter() {
+        for table in &engram.tables {
+            // Legacy pre-encoding `ModelIndex` fixtures leave `encoding == 0` with two planes.
+            let encoding = if table.encoding == wire::engram_table::Encoding::Unspecified as i32 {
+                wire::engram_table::Encoding::Fp8E4m3E8m0 as i32
+            } else {
+                table.encoding
+            };
+            let has_scales = crate::core::schema::engram_encoding_has_scales(encoding)?;
+            validate_shards_for_owners(table, world, &engram.owner_ranks, has_scales)?;
+            if table.shards.is_empty() {
+                result.push((
+                    None,
+                    table
+                        .weights
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing table plane"))?,
+                ));
+                if let Some(scales) = crate::core::schema::engram_scales(encoding, &table.scales)? {
+                    result.push((None, scales));
+                }
+            } else {
+                for shard in &table.shards {
+                    if selected.is_none_or(|rank| rank == shard.rank as usize) {
+                        result.push((
+                            Some(shard.rank as usize),
+                            shard
+                                .weights
+                                .as_ref()
+                                .ok_or_else(|| invalid("missing table partition plane"))?,
+                        ));
+                        if let Some(scales) =
+                            crate::core::schema::engram_scales(encoding, &shard.scales)?
+                        {
+                            result.push((Some(shard.rank as usize), scales));
+                        }
                     }
                 }
             }
@@ -67,36 +69,58 @@ pub(super) fn spans(
     Ok(result)
 }
 
+#[cfg(test)]
 fn validate_shards(table: &wire::EngramTable, world: usize, has_scales: bool) -> Result<()> {
+    validate_shards_for_owners(table, world, &[], has_scales)
+}
+
+fn validate_shards_for_owners(
+    table: &wire::EngramTable,
+    world: usize,
+    owner_ranks: &[u32],
+    has_scales: bool,
+) -> Result<()> {
     if table.shards.is_empty() {
         return Ok(());
     }
+    let owners: Vec<u32> = if owner_ranks.is_empty() {
+        (0..world as u32).collect()
+    } else {
+        let mut prev: Option<u32> = None;
+        for &r in owner_ranks {
+            if r as usize >= world || prev.is_some_and(|p| r <= p) {
+                return Err(invalid("invalid embedding owner_ranks"));
+            }
+            prev = Some(r);
+        }
+        owner_ranks.to_vec()
+    };
     if table.weights.is_some()
         || table.scales.is_some()
         || table.request_buffer.is_empty()
         || world == 0
-        || table.shards.len() < world
+        || table.shards.len() < owners.len()
     {
         return Err(invalid("invalid partitioned embedding storage"));
     }
     let mut end = 0u64;
-    let mut current_rank: Option<u32> = None;
+    let mut owner_pos: Option<usize> = None;
     let mut rank_has_planes: Option<bool> = None;
     for shard in &table.shards {
-        let rank_changed = match current_rank {
+        let (next_pos, rank_changed) = match owner_pos {
             None => {
-                if shard.rank != 0 {
+                if shard.rank != owners[0] {
                     return Err(invalid(
-                        "embedding partitions must cover table rows in rank order",
+                        "embedding partitions must cover table rows in owner rank order",
                     ));
                 }
-                true
+                (0, true)
             }
-            Some(prev) if shard.rank == prev => false,
-            Some(prev) if shard.rank == prev + 1 => true,
+            Some(pos) if shard.rank == owners[pos] => (pos, false),
+            Some(pos) if pos + 1 < owners.len() && shard.rank == owners[pos + 1] => (pos + 1, true),
             Some(_) => {
                 return Err(invalid(
-                    "embedding partitions must cover table rows in rank order",
+                    "embedding partitions must cover table rows in owner rank order",
                 ));
             }
         };
@@ -105,7 +129,7 @@ fn validate_shards(table: &wire::EngramTable, world: usize, has_scales: bool) ->
                 "embedding partitions must cover table rows in rank order",
             ));
         }
-        current_rank = Some(shard.rank);
+        owner_pos = Some(next_pos);
         end = end
             .checked_add(shard.rows)
             .ok_or_else(|| invalid("embedding partition overflow"))?;
@@ -127,9 +151,9 @@ fn validate_shards(table: &wire::EngramTable, world: usize, has_scales: bool) ->
             return Err(invalid("missing embedding partition plane"));
         }
     }
-    if current_rank.is_none_or(|last| last as usize + 1 != world) {
+    if owner_pos != Some(owners.len() - 1) {
         return Err(invalid(
-            "embedding partitions must cover every deployment rank",
+            "embedding partitions must cover every owning deployment rank",
         ));
     }
     if end != table.rows {
@@ -249,7 +273,7 @@ pub(super) fn decode_with_locations(
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };
         let has_scales = scale_bytes.is_some();
-        validate_shards(&table, world, has_scales)?;
+        validate_shards_for_owners(&table, world, &value.owner_ranks, has_scales)?;
         let geometry = table
             .hash
             .as_ref()
@@ -889,6 +913,7 @@ mod tests {
             token_map: vec![0, 1, 2, 3],
             pad_token_id: 2,
             compressed_vocabulary: 4,
+            owner_ranks: vec![],
             tables: vec![table],
         };
         let mut buffers = vec![
@@ -1187,6 +1212,7 @@ mod tests {
                 token_map: vec![],
                 pad_token_id: 0,
                 compressed_vocabulary: rows as u32,
+                owner_ranks: vec![],
                 tables: vec![table],
             };
             let core = Core {

@@ -561,6 +561,13 @@ impl Verified {
             if body.rank >= rank_count {
                 return Err(invalid("rank id is outside its deployment"));
             }
+            if let Some(cluster) = &deployment.cluster
+                && !cluster.rank_roles.is_empty()
+                && body.role != runtime::RankRole::Unspecified as i32
+                && cluster.rank_roles.get(body.rank as usize).copied() != Some(body.role)
+            {
+                return Err(invalid("rank body role disagrees with cluster rank_roles"));
+            }
             let commitment = deployment
                 .ranks
                 .iter()
@@ -4074,6 +4081,7 @@ mod tests {
                     token_map: vec![1, 2],
                     pad_token_id: 0,
                     compressed_vocabulary: 8,
+                    owner_ranks: vec![],
                     tables: vec![wire::EngramTable {
                         layer: 1,
                         rows: 4,
@@ -4132,6 +4140,7 @@ mod tests {
                     token_map: vec![1, 2],
                     pad_token_id: 0,
                     compressed_vocabulary: 8,
+                    owner_ranks: vec![],
                     tables: vec![wire::EngramTable {
                         layer: 1,
                         rows: ENGRAM_ROWS as u64,
@@ -4218,6 +4227,7 @@ mod tests {
                     token_map: vec![1, 2],
                     pad_token_id: 0,
                     compressed_vocabulary: if mismatch { 9 } else { 8 },
+                    owner_ranks: vec![],
                     tables: vec![wire::EngramTable {
                         layer: 1,
                         rows: ENGRAM_ROWS as u64,

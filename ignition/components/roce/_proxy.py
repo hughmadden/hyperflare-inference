@@ -15,7 +15,7 @@ import flare_heliopause
 from ._routes import neighbor_ranks as _neighbor_ranks
 
 BLOB_STRUCT_ERR = "roce proxy blob size mismatch"
-ABI_VERSION = 15
+ABI_VERSION = 16
 MAX_LANES = 4
 
 
@@ -122,9 +122,12 @@ class Proxy:
         varlen_bytes: int = 0,
         ring: bool = False,
         ring_open: bool = False,
+        star: bool = False,
         lanes: int = 1,
         traffic_class: int = 0,
     ) -> None:
+        if star and (ring or ring_open):
+            raise ValueError("star topology cannot be combined with ring or ring_open")
         if not 1 <= int(lanes) <= MAX_LANES:
             raise ValueError(f"lanes must be 1..{MAX_LANES}, got {lanes}")
         if isinstance(gid_index, int) and not isinstance(gid_index, bool):
@@ -152,6 +155,7 @@ class Proxy:
         self.hca_names = tuple(hca_names)
         self.ring = bool(ring)
         self.ring_open = bool(ring_open)
+        self.star = bool(star)
         self.lanes = int(lanes)
         self.traffic_class = _validate_traffic_class(traffic_class)
         self._proxy = roce_proxy_cls(
@@ -168,7 +172,9 @@ class Proxy:
             int(varlen_bytes),
         )
         try:
-            if self.ring_open:
+            if self.star:
+                self._proxy.enable_star(0)
+            elif self.ring_open:
                 self._proxy.enable_ring_open()
             elif self.ring:
                 self._proxy.enable_ring()
@@ -198,15 +204,22 @@ class Proxy:
             self.rank, self.world_size, ring_open=self.ring_open
         ) | {self.rank}
         for peer, rail_links in enumerate(routes):
+            star_unlinked = self.star and self.rank != 0 and peer != 0
             relayed = (self.ring or self.ring_open) and peer not in neighbors
+            if star_unlinked and rail_links:
+                raise RuntimeError("star routes must leave non-hub peer pairs unconnected")
             if relayed and rail_links:
                 raise RuntimeError("ring routes must leave non-neighbors unconnected")
-            if peer != self.rank and not relayed and len(rail_links) != rails:
+            if peer != self.rank and not relayed and not star_unlinked and len(rail_links) != rails:
                 raise RuntimeError(
                     f"RoCE routes to rank {peer} have {len(rail_links)} rails, expected {rails}"
                 )
             for k in range(rails):
-                link = rail_links[k] if peer != self.rank and not relayed else (0, 0)
+                link = (
+                    rail_links[k]
+                    if peer != self.rank and not relayed and not star_unlinked
+                    else (0, 0)
+                )
                 flat.extend((int(link[0]), int(link[1])))
         self._proxy.connect(b"".join(blobs), flat, int(rails))
 

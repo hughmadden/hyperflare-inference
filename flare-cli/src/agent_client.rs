@@ -167,7 +167,7 @@ impl Client {
             os: Some(std::env::consts::OS.to_owned()),
             arch: Some(std::env::consts::ARCH.to_owned()),
             instance_id: None,
-            roce_transport: cfg!(feature = "roce"),
+            roce_transport: cfg!(target_os = "linux"),
         };
         let hello = exchange_hello(&mut session, &mine)?;
         if deadline.is_some() {

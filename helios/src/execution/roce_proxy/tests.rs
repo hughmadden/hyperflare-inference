@@ -734,7 +734,7 @@ impl MockCluster {
                             (&*(ctrl.add(CTRL_SEQ * 4) as *const AtomicU32))
                                 .store(initial_seq as u32, Ordering::Release);
                         }
-                        RoceSeqAbi::V15U64 => {
+                        RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => {
                             (&*(ctrl.add(CTRL15_SEQ) as *const AtomicU64))
                                 .store(initial_seq, Ordering::Release);
                         }
@@ -764,7 +764,7 @@ impl MockCluster {
     }
 
     fn ctrl15_u64(&self, rank: usize, byte_off: usize) -> &AtomicU64 {
-        assert_eq!(self.seq_abi, RoceSeqAbi::V15U64);
+        assert!(matches!(self.seq_abi, RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64));
         unsafe {
             &*(self.regions[rank]
                 .as_ptr()
@@ -773,7 +773,7 @@ impl MockCluster {
     }
 
     fn ctrl15_u32(&self, rank: usize, byte_off: usize) -> &AtomicU32 {
-        assert_eq!(self.seq_abi, RoceSeqAbi::V15U64);
+        assert!(matches!(self.seq_abi, RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64));
         unsafe {
             &*(self.regions[rank]
                 .as_ptr()
@@ -2567,7 +2567,7 @@ fn mr_isolation_excludes_send_ctrl_header_and_ring_outgoing_from_remote_write() 
 
         let (credit_off, ctrl_bytes) = match seq_abi {
             RoceSeqAbi::V14U32 => (CTRL_CREDIT * 4, ROCE_CTRL_BYTES_V14 as usize),
-            RoceSeqAbi::V15U64 => (CTRL15_CREDIT, ROCE_CTRL_BYTES_V15 as usize),
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => (CTRL15_CREDIT, ROCE_CTRL_BYTES_V15 as usize),
         };
         let credit_start = base + layout.ctrl_off as usize + credit_off;
         let credit_end = base + layout.ctrl_off as usize + ctrl_bytes;
@@ -3053,16 +3053,16 @@ fn ring_rejected_doorbell(cluster: &MockCluster) {
                 .store(64, Ordering::Relaxed);
             cluster
                 .ctrl_word(0, CTRL_SLOT_KIND + 1)
-                .store(10, Ordering::Relaxed);
+                .store(99, Ordering::Relaxed);
             cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
         }
-        RoceSeqAbi::V15U64 => {
+        RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => {
             cluster
                 .ctrl15_u32(0, CTRL15_SLOT_NBYTES + 4)
                 .store(64, Ordering::Relaxed);
             cluster
                 .ctrl15_u32(0, CTRL15_SLOT_KIND + 4)
-                .store(10, Ordering::Relaxed);
+                .store(99, Ordering::Relaxed);
             cluster
                 .ctrl15_u64(0, CTRL15_SEQ)
                 .store(1, Ordering::Release);
@@ -3108,7 +3108,7 @@ fn idle_proxy_parks_then_naps_and_dispatches_and_stops_in_each_wait() {
                     assert!(
                         cluster.proxies[0]
                             .error()
-                            .contains("unknown op kind 10 at seq 1"),
+                            .contains("unknown op kind 99 at seq 1"),
                         "{label}: {}",
                         cluster.proxies[0].error()
                     );
@@ -3492,5 +3492,225 @@ mod wfet_wait {
                 us(reference)
             );
         }
+    }
+}
+
+fn spawn_star_cluster(
+    seq_abi: RoceSeqAbi,
+    world: usize,
+    n_rail: usize,
+    slot_bytes: u64,
+) -> (Vec<AlignedRegion>, Vec<RoceProxy<MockVerbs>>, RoceLayout) {
+    let layout = roce_layout_for_abi(seq_abi, world, slot_bytes, 0, 0).unwrap();
+    let fabric = MockVerbs::new(false);
+    let mut regions = Vec::with_capacity(world);
+    let mut proxies = Vec::with_capacity(world);
+    let hca_names: Vec<&str> = (0..n_rail)
+        .map(|k| if k == 0 { "mock0" } else { "mock1" })
+        .collect();
+    let gids = vec![0i32; n_rail];
+    for r in 0..world {
+        fabric.set_current_rank(r);
+        regions.push(AlignedRegion::new_zeroed(layout.total_bytes as usize));
+        fabric.register_region_range(regions[r].as_ptr() as usize, layout.total_bytes as usize);
+        let proxy = unsafe {
+            RoceProxy::create_with_backend_and_abi(
+                fabric.clone(),
+                seq_abi,
+                world,
+                r,
+                &hca_names,
+                &gids,
+                0,
+                4,
+                regions[r].as_mut_ptr(),
+                layout.total_bytes,
+                slot_bytes,
+                0,
+                0,
+            )
+        }
+        .unwrap();
+        proxy.enable_star(0).unwrap();
+        proxies.push(proxy);
+    }
+    let mut all_blobs = Vec::with_capacity(world * ROCE_BLOB_BYTES);
+    for p in &proxies {
+        all_blobs.extend_from_slice(&p.local_blob().unwrap());
+    }
+    for (r, p) in proxies.iter().enumerate() {
+        let mut routes = vec![-1i32; world * n_rail * 2];
+        for peer in 0..world {
+            if peer != r && (r == 0 || peer == 0) {
+                for k in 0..n_rail {
+                    routes[(peer * n_rail + k) * 2] = k as i32;
+                    routes[(peer * n_rail + k) * 2 + 1] = k as i32;
+                }
+            }
+        }
+        // Star connect skips unlinked (r > 0 && peer > 0) pairs even with sentinel -1 routes.
+        p.connect(&all_blobs, &routes, n_rail).unwrap();
+        p.start().unwrap();
+    }
+    (regions, proxies, layout)
+}
+
+#[test]
+fn hub_spoke_scatter_gather_and_zero_byte_peer_no_deadlock() {
+    use super::abi::{
+        CTRL16_HUB_RANK, CTRL16_PEER_NBYTES, CTRL16_PEER_OFFSET, KIND_HUB_SPOKE_GATHER,
+        KIND_HUB_SPOKE_SCATTER, ROCE_MAX_PEERS,
+    };
+
+    let world = 3usize;
+    let n_rail = 1usize;
+    let slot_bytes = 8192u64;
+    let (regions, proxies, layout) = spawn_star_cluster(RoceSeqAbi::V16U64, world, n_rail, slot_bytes);
+
+    let wait_flag = |rank: usize, byte_off: u64, expected: u64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let atom = unsafe {
+            &*(regions[rank].as_ptr().add(byte_off as usize) as *const AtomicU64)
+        };
+        while atom.load(Ordering::Acquire) != expected {
+            for (r, p) in proxies.iter().enumerate() {
+                if p.failed() {
+                    panic!("rank {r} proxy failed: {}", p.error());
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for rank {rank} flag {expected}");
+            std::thread::yield_now();
+        }
+    };
+
+    // Seq 1 (slot 1): hub 0 scatters 4096 B to peer 1 at offset 0 and 0 B to peer 2 at offset 4096.
+    let seq1 = 1u64;
+    let slot1 = (seq1 & 1) as usize;
+    unsafe {
+        let send0 = (regions[0].as_ptr() as *mut u8)
+            .add((layout.send_off + (slot1 as u64) * slot_bytes) as usize);
+        std::slice::from_raw_parts_mut(send0, 4096).fill(0x5Au8);
+        let ctrl0 = regions[0].as_ptr().add(layout.ctrl_off as usize);
+        (&*(ctrl0.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL16_PEER_OFFSET + (slot1 * ROCE_MAX_PEERS + 1) * 8) as *const AtomicU64))
+            .store(0, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL16_PEER_NBYTES + (slot1 * ROCE_MAX_PEERS + 1) * 4) as *const AtomicU32))
+            .store(4096, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL16_PEER_OFFSET + (slot1 * ROCE_MAX_PEERS + 2) * 8) as *const AtomicU64))
+            .store(4096, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL16_PEER_NBYTES + (slot1 * ROCE_MAX_PEERS + 2) * 4) as *const AtomicU32))
+            .store(0, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SLOT_KIND + slot1 * 4) as *const AtomicU32))
+            .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SEQ) as *const AtomicU64)).store(seq1, Ordering::Release);
+        // Compute peers advance seq1 in lockstep as receiver-only scatter participants.
+        for peer in 1..world {
+            let ctrl = regions[peer].as_ptr().add(layout.ctrl_off as usize);
+            (&*(ctrl.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+            (&*(ctrl.add(CTRL15_SLOT_KIND + slot1 * 4) as *const AtomicU32))
+                .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+            (&*(ctrl.add(CTRL15_SEQ) as *const AtomicU64)).store(seq1, Ordering::Release);
+        }
+    }
+    let hub_flag_off = layout.flag_off + (slot1 as u64) * (n_rail as u64) * ROCE_FLAG_STRIDE;
+    wait_flag(1, hub_flag_off, seq1);
+    wait_flag(2, hub_flag_off, seq1); // zero-byte peer still gets completion flag
+
+    let recv1 = unsafe {
+        let off = layout.recv_off + (slot1 as u64) * slot_bytes;
+        std::slice::from_raw_parts(regions[1].as_ptr().add(off as usize), 4096)
+    };
+    assert!(recv1.iter().all(|&b| b == 0x5Au8));
+
+    // Seq 2 (slot 0): peers 1 (2048 B) and 2 (0 B) gather back to hub 0; zero peer<->peer writes.
+    let seq2 = 2u64;
+    let slot2 = (seq2 & 1) as usize;
+    unsafe {
+        let send1 = (regions[1].as_ptr() as *mut u8)
+            .add((layout.send_off + (slot2 as u64) * slot_bytes + 512) as usize);
+        std::slice::from_raw_parts_mut(send1, 2048).fill(0xA5u8);
+        for (peer, off, len) in [(1usize, 512u64, 2048u32), (2usize, 0u64, 0u32)] {
+            let ctrl = regions[peer].as_ptr().add(layout.ctrl_off as usize);
+            (&*(ctrl.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+            (&*(ctrl.add(CTRL16_PEER_OFFSET + (slot2 * ROCE_MAX_PEERS) * 8) as *const AtomicU64))
+                .store(off, Ordering::Relaxed);
+            (&*(ctrl.add(CTRL16_PEER_NBYTES + (slot2 * ROCE_MAX_PEERS) * 4) as *const AtomicU32))
+                .store(len, Ordering::Relaxed);
+            (&*(ctrl.add(CTRL15_SLOT_KIND + slot2 * 4) as *const AtomicU32))
+                .store(KIND_HUB_SPOKE_GATHER, Ordering::Relaxed);
+            (&*(ctrl.add(CTRL15_SEQ) as *const AtomicU64)).store(seq2, Ordering::Release);
+        }
+        // Hub 0 advances seq2 in lockstep as receiver-only gather participant.
+        let ctrl0 = regions[0].as_ptr().add(layout.ctrl_off as usize);
+        (&*(ctrl0.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SLOT_KIND + slot2 * 4) as *const AtomicU32))
+            .store(KIND_HUB_SPOKE_GATHER, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SEQ) as *const AtomicU64)).store(seq2, Ordering::Release);
+    }
+    let p1_flag_on_hub =
+        layout.flag_off + ((ROCE_SLOTS as u64) + slot2 as u64) * (n_rail as u64) * ROCE_FLAG_STRIDE;
+    let p2_flag_on_hub = layout.flag_off
+        + (2 * (ROCE_SLOTS as u64) + slot2 as u64) * (n_rail as u64) * ROCE_FLAG_STRIDE;
+    wait_flag(0, p1_flag_on_hub, seq2);
+    wait_flag(0, p2_flag_on_hub, seq2);
+
+    let hub_recv_p1 = unsafe {
+        let off = layout.recv_off + ((ROCE_SLOTS as u64) + slot2 as u64) * slot_bytes + 512;
+        std::slice::from_raw_parts(regions[0].as_ptr().add(off as usize), 2048)
+    };
+    assert!(hub_recv_p1.iter().all(|&b| b == 0xA5u8));
+    // Verify peer 1 and peer 2 never received flags from each other.
+    let p2_flag_on_p1 = layout.flag_off
+        + (2 * (ROCE_SLOTS as u64) + slot2 as u64) * (n_rail as u64) * ROCE_FLAG_STRIDE;
+    let p1_flag_on_p2 =
+        layout.flag_off + ((ROCE_SLOTS as u64) + slot2 as u64) * (n_rail as u64) * ROCE_FLAG_STRIDE;
+    unsafe {
+        assert_eq!(
+            (&*(regions[1].as_ptr().add(p2_flag_on_p1 as usize) as *const AtomicU64))
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            (&*(regions[2].as_ptr().add(p1_flag_on_p2 as usize) as *const AtomicU64))
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+    for p in proxies {
+        p.stop();
+    }
+}
+
+#[test]
+fn hub_spoke_ops_rejected_on_v14_and_v15() {
+    use super::abi::KIND_HUB_SPOKE_SCATTER;
+
+    for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+        let cluster = MockCluster::build(
+            seq_abi, 2, 1, 4096, 0, 0, None, None, None, false, 0, None,
+        );
+        match seq_abi {
+            RoceSeqAbi::V14U32 => {
+                cluster
+                    .ctrl_word(0, CTRL_SLOT_KIND + 1)
+                    .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+                cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+            }
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => {
+                cluster
+                    .ctrl15_u32(0, CTRL15_SLOT_KIND + 4)
+                    .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+                cluster
+                    .ctrl15_u64(0, CTRL15_SEQ)
+                    .store(1, Ordering::Release);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cluster.proxies[0].failed() {
+            assert!(Instant::now() < deadline, "{seq_abi:?} did not reject KIND_HUB_SPOKE_SCATTER");
+            std::thread::yield_now();
+        }
+        let err = cluster.proxies[0].error();
+        assert!(err.contains("ABI 16"), "unexpected error on {seq_abi:?}: {err}");
     }
 }

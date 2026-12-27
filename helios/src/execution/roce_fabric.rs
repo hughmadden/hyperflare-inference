@@ -292,6 +292,9 @@ pub enum Shape {
     /// intermediate ConnectX-7 NICs forward non-neighbor RoCEv2 packets in hardware (`skip_sw`
     /// `in_hw`), and every rank opens direct queue pairs to every peer without CPU proxy relaying.
     HairpinChain,
+    /// Hub-and-spoke star topology (`TOPOLOGY_HUB_SPOKE`): rank 0 links directly to every
+    /// compute peer `1..world-1`, and compute peers hold no direct peer-to-peer links.
+    Star,
 }
 
 impl Shape {
@@ -333,7 +336,7 @@ impl Shape {
     /// The command-line flags that round-trip through [`Shape::from_flags`].
     pub fn flags(self) -> &'static [&'static str] {
         match self {
-            Shape::Mesh => &[],
+            Shape::Mesh | Shape::Star => &[],
             Shape::HairpinRing => &["--roce-ring"],
             Shape::Ring => &["--roce-ring", "--roce-proxy"],
             Shape::HairpinChain => &["--roce-chain"],
@@ -345,7 +348,7 @@ impl Shape {
     /// [`Shape::from_flags`] and [`Shape::from_persisted`].
     pub fn to_flags(self) -> (bool, bool, bool, bool) {
         match self {
-            Shape::Mesh => (false, false, false, false),
+            Shape::Mesh | Shape::Star => (false, false, false, false),
             Shape::Ring => (true, false, true, false),
             Shape::Chain => (false, true, true, false),
             Shape::HairpinRing => (true, false, false, true),
@@ -360,6 +363,17 @@ impl Shape {
             Shape::Chain => "chain",
             Shape::HairpinRing => "hairpin-ring",
             Shape::HairpinChain => "hairpin-chain",
+            Shape::Star => "star",
+        }
+    }
+
+    /// Derive the default RoCE shape from a core's declared `ClusterTopology`.
+    #[cfg(feature = "runtime-core")]
+    pub fn from_cluster_topology(topology: crate::runtime_core::wire::ClusterTopology) -> Self {
+        match topology {
+            crate::runtime_core::wire::ClusterTopology::TopologyHubSpoke => Shape::Star,
+            crate::runtime_core::wire::ClusterTopology::TopologyUnspecified
+            | crate::runtime_core::wire::ClusterTopology::TopologyTensorParallel => Shape::Mesh,
         }
     }
 
@@ -411,6 +425,7 @@ impl Shape {
                 peer != rank && (peer == (rank + 1) % world || peer == (rank + world - 1) % world)
             }
             Shape::Chain => peer + 1 == rank || peer == rank + 1,
+            Shape::Star => peer != rank && (rank == 0 || peer == 0),
         }
     }
 }
@@ -3496,5 +3511,34 @@ mod tests {
             err.contains("every rank needs at least one RoCE device"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn shape_star_routes_only_via_hub() {
+        assert_eq!(Shape::Star.name(), "star");
+        assert!(!Shape::Star.is_hairpin());
+        assert!(!Shape::Star.relays());
+        assert!(Shape::Star.validate_serving_world(3).is_ok());
+        assert!(Shape::Star.validate_serving_world(1).is_err());
+        assert!(Shape::Star.linked(0, 1, 3));
+        assert!(Shape::Star.linked(0, 2, 3));
+        assert!(Shape::Star.linked(1, 0, 3));
+        assert!(!Shape::Star.linked(1, 2, 3));
+        assert!(!Shape::Star.linked(2, 1, 3));
+        let endpoints: Vec<Vec<Endpoint>> = (1..=3u8)
+            .map(|host| {
+                vec![Endpoint {
+                    name: format!("r{host}d0"),
+                    ipv4: Some((Ipv4Addr::new(10, 0, 140, host), 24)),
+                    ..Endpoint::default()
+                }]
+            })
+            .collect();
+        let (r0, t0) = plan_shape_routes_with_transit(&endpoints, 0, 1, Shape::Star, Links::All).unwrap();
+        assert!(r0[0].is_empty() && !r0[1].is_empty() && !r0[2].is_empty());
+        assert!(t0.iter().all(|&t| !t));
+        let (r1, t1) = plan_shape_routes_with_transit(&endpoints, 1, 1, Shape::Star, Links::All).unwrap();
+        assert!(!r1[0].is_empty() && r1[1].is_empty() && r1[2].is_empty());
+        assert!(t1.iter().all(|&t| !t));
     }
 }

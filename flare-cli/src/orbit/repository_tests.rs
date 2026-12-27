@@ -207,6 +207,9 @@ fn build_signed_repository_core(
                 cluster: export_id.map(|id| flare_helios::runtime_core::wire::Cluster {
                     world: tp,
                     export_id: id.into(),
+                    topology: 0,
+                    peer_group_size: 0,
+                    rank_roles: Vec::new(),
                 }),
                 ..Default::default()
             },

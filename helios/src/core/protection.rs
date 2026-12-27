@@ -1971,6 +1971,7 @@ mod tests {
     fn rank_body(rank: u32) -> wire::RankBody {
         wire::RankBody {
             rank,
+            role: 0,
             deployment_id: "sm120-tp2".into(),
             context: Some(runtime::Context::default()),
             reservations: vec![],
@@ -2076,6 +2077,7 @@ mod tests {
         let deployment = wire::DeploymentBody {
             deployment_id: "sm120-tp2".into(),
             architecture: vec![12, 0],
+            rank_architectures: vec![],
             tensor_parallel: 2,
             contract: Some(runtime::ServingContract::default()),
             cluster: None,

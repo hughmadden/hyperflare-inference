@@ -904,6 +904,9 @@ mod tests {
                     cluster: Some(flare_helios::runtime_core::wire::Cluster {
                         world: 2,
                         export_id: "spark-tp2-export".into(),
+                        topology: 0,
+                        peer_group_size: 0,
+                        rank_roles: Vec::new(),
                     }),
                     contract: Some(contract),
                     ..Default::default()

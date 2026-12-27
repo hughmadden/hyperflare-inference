@@ -28,7 +28,8 @@ pub const ROCE_RELAY_OPS: u32 = ROCE_SEND_DEPTH / 8;
 pub const ROCE_RESERVE_OPS: u32 = 48;
 
 pub const ROCE_ABI_VERSION_V14: u32 = 14;
-pub const ROCE_ABI_VERSION: u32 = 15;
+pub const ROCE_ABI_VERSION_V15: u32 = 15;
+pub const ROCE_ABI_VERSION: u32 = 16;
 pub const ROCE_DEFAULT_LANES: usize = 4;
 pub const ROCE_MAX_CHUNKS: usize = 64;
 pub const ROCE_VARLEN_MAX_CHUNKS: usize = 512;
@@ -44,6 +45,8 @@ pub enum RoceSeqAbi {
     V14U32,
     /// 64-bit sequences over an 8 KiB control page (core proxy ABI 15).
     V15U64,
+    /// 64-bit sequences over an 8 KiB control page with hub-spoke scatter/gather ops (ABI 16).
+    V16U64,
 }
 
 impl RoceSeqAbi {
@@ -51,12 +54,15 @@ impl RoceSeqAbi {
     ///
     /// ABI 9, 10, 11, and 14 share the 32-bit sequence and 4 KiB control-page layout.
     /// ABI 15 widens sequences, readiness flags, and credits to 64-bit over an 8 KiB
-    /// control page. ABI 12, 13, and versions above 15 are unsupported.
+    /// control page. ABI 16 adds hub-and-spoke scatter/gather descriptors in the
+    /// unused tail of the same 8 KiB control page. ABI 12, 13, and versions above 16
+    /// are unsupported.
     #[inline]
     pub const fn from_core_abi(abi: u32) -> Option<Self> {
         match abi {
             9 | 10 | 11 | 14 => Some(Self::V14U32),
             15 => Some(Self::V15U64),
+            16 => Some(Self::V16U64),
             _ => None,
         }
     }
@@ -66,7 +72,8 @@ impl RoceSeqAbi {
     pub const fn wire_abi(self) -> u32 {
         match self {
             Self::V14U32 => ROCE_ABI_VERSION_V14,
-            Self::V15U64 => ROCE_ABI_VERSION,
+            Self::V15U64 => ROCE_ABI_VERSION_V15,
+            Self::V16U64 => ROCE_ABI_VERSION,
         }
     }
 
@@ -75,25 +82,25 @@ impl RoceSeqAbi {
     pub const fn ctrl_bytes(self) -> u64 {
         match self {
             Self::V14U32 => ROCE_CTRL_BYTES_V14,
-            Self::V15U64 => ROCE_CTRL_BYTES_V15,
+            Self::V15U64 | Self::V16U64 => ROCE_CTRL_BYTES_V15,
         }
     }
 
-    /// Byte width of inline RDMA readiness and credit writes (`4` for V14, `8` for V15).
+    /// Byte width of inline RDMA readiness and credit writes (`4` for V14, `8` for V15/V16).
     #[inline]
     pub const fn flag_bytes(self) -> u32 {
         match self {
             Self::V14U32 => 4,
-            Self::V15U64 => 8,
+            Self::V15U64 | Self::V16U64 => 8,
         }
     }
 
-    /// Highest valid collective sequence before exhaustion (`i32::MAX` for V14, `i64::MAX` for V15).
+    /// Highest valid collective sequence before exhaustion (`i32::MAX` for V14, `i64::MAX` for V15/V16).
     #[inline]
     pub const fn max_seq(self) -> u64 {
         match self {
             Self::V14U32 => i32::MAX as u64,
-            Self::V15U64 => i64::MAX as u64,
+            Self::V15U64 | Self::V16U64 => i64::MAX as u64,
         }
     }
 
@@ -103,7 +110,7 @@ impl RoceSeqAbi {
     pub(crate) const fn ctrl_offsets(self) -> &'static RoceCtrlOffsets {
         match self {
             Self::V14U32 => &CTRL_OFFSETS_V14,
-            Self::V15U64 => &CTRL_OFFSETS_V15,
+            Self::V15U64 | Self::V16U64 => &CTRL_OFFSETS_V15,
         }
     }
 }
@@ -189,6 +196,12 @@ pub const CTRL15_READY_AG: usize = 0x0300;
 pub const CTRL15_READY_VL: usize = 0x0500;
 pub const CTRL15_CREDIT: usize = 0x1500;
 
+// ABI 16 hub-and-spoke descriptor offsets in the unused tail of the 8 KiB control page.
+// Indexed as `[slot][peer]` with `slot in 0..ROCE_SLOTS` and `peer in 0..ROCE_MAX_PEERS`.
+pub const CTRL16_PEER_OFFSET: usize = 0x1600;
+pub const CTRL16_PEER_NBYTES: usize = 0x1700;
+pub const CTRL16_HUB_RANK: usize = 0x1780;
+
 // Start-of-op credit phase masks.
 pub const CREDIT_RS: u32 = 1;
 pub const CREDIT_AG: u32 = 2;
@@ -204,6 +217,8 @@ pub const KIND_RING2_STEP2: u32 = 6;
 pub const KIND_RING_RS: u32 = 7;
 pub const KIND_RING_AG: u32 = 8;
 pub const KIND_RING_RSAG: u32 = 9;
+pub const KIND_HUB_SPOKE_SCATTER: u32 = 10;
+pub const KIND_HUB_SPOKE_GATHER: u32 = 11;
 
 // Two-step 4-rank closed-ring batched signaling bounds.
 pub const RING2_SIGNAL_STRIDE: u8 = 16;
@@ -278,7 +293,15 @@ const _: () = assert!(
         && (CTRL15_CREDIT as u64)
             + (ROCE_MAX_PEERS as u64) * 8
             + ((ROCE_MAX_RAILS - 1) as u64) * ROCE_FLAG_STRIDE
-            <= ROCE_CTRL_BYTES_V15
+            <= CTRL16_PEER_OFFSET as u64
+);
+const _: () = assert!(
+    CTRL16_PEER_OFFSET % 8 == 0
+        && CTRL16_PEER_OFFSET + ROCE_SLOTS * ROCE_MAX_PEERS * 8 <= CTRL16_PEER_NBYTES
+        && CTRL16_PEER_NBYTES % 4 == 0
+        && CTRL16_PEER_NBYTES + ROCE_SLOTS * ROCE_MAX_PEERS * 4 <= CTRL16_HUB_RANK
+        && CTRL16_HUB_RANK % 4 == 0
+        && (CTRL16_HUB_RANK as u64) + 4 <= ROCE_CTRL_BYTES_V15
 );
 const _: () = assert!((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1)) == 0);
 const _: () = assert!(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS);

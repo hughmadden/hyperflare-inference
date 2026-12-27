@@ -943,6 +943,7 @@ fn publish_payload_with_fd_limits(
         let deployment = pwire::DeploymentBody {
             deployment_id: deployment_id.clone(),
             architecture,
+            rank_architectures: Vec::new(),
             tensor_parallel: rank_count,
             contract: root_rank.contract.clone(),
             cluster: cluster.clone(),
@@ -2093,6 +2094,7 @@ fn core_engram_with_atoms(
         pad_token_id: engram.pad_token_id,
         compressed_vocabulary: engram.compressed_vocabulary,
         tables,
+        owner_ranks: engram.owner_ranks.clone(),
     })
 }
 
@@ -2810,6 +2812,7 @@ fn rank_plan_with_atoms(
     payload_export::coalesce_initializers(&mut initializers)?;
     let mut body = pwire::RankBody {
             rank: rank_index,
+            role: bundle.role,
             deployment_id: deployment_id.to_string(),
             context: bundle.context.clone(),
             reservations: bundle.reservations.clone(),

@@ -2297,6 +2297,7 @@ mod payload_tests {
     fn rank() -> payload::RankBody {
         payload::RankBody {
             rank: 0,
+            role: 0,
             deployment_id: "sm120-tp1".into(),
             context: Some(wire::Context::default()),
             reservations: vec![wire::Reservation {
