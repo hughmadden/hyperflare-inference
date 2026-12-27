@@ -50,6 +50,7 @@ pub struct Server {
     pub advertise: Option<bool>,
     pub scheduler_policy: Option<String>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
+    pub thinking_loop_guard: Option<String>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
@@ -479,6 +480,19 @@ impl Configuration {
         self.server
             .thinking_token_budget
             .map(std::num::NonZeroU32::get)
+    }
+
+    pub fn thinking_loop_guard(
+        &self,
+    ) -> Result<Option<flare_helios::server::ThinkingLoopGuardMode>, Failure> {
+        nonempty(self.server.thinking_loop_guard.as_deref())
+            .map(|value| {
+                value
+                    .parse::<flare_helios::server::ThinkingLoopGuardMode>()
+                    .map_err(|error| format!("server.thinking_loop_guard: {error}"))
+            })
+            .transpose()
+            .map_err(Into::into)
     }
 
     pub fn sleep_on_idle(&self) -> Result<Option<std::time::Duration>, Failure> {

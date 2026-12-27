@@ -107,7 +107,7 @@ fn validate_body(body: &Value, opts: &Options) -> Result<()> {
             if !matches!(
                 name.as_str(),
                 "model" | "messages" | "tools" | "tool_choice" | "response_format"
-                    | "thinking_token_budget" | "reasoning_effort" | "chat_template_kwargs"
+                    | "thinking_token_budget" | "thinking_loop_guard" | "reasoning_effort" | "chat_template_kwargs"
                     | "add_generation_prompt" | "continue_final_message" | "add_special_tokens"
                     | "return_token_strs" | "max_tokens" | "max_completion_tokens" | "metadata"
                     | "chat_template" | "mm_processor_kwargs" | "media_io_kwargs" | "truncation"

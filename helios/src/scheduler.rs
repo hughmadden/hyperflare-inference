@@ -2066,6 +2066,16 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Permanently disables host copy-drafting for `handle` and clears its copy index.
+    /// Returns `true` if copy-drafting was previously enabled, `false` if already disabled.
+    pub fn disable_copy_for_request(&mut self, handle: RequestHandle) -> Result<bool> {
+        let request = self.request_mut(handle)?;
+        let was_enabled = !request.copy_disabled;
+        request.copy_disabled = true;
+        request.copy_state = None;
+        Ok(was_enabled)
+    }
+
     pub(super) fn request_allows_copy_spec(
         &self,
         request: &LiveRequest,

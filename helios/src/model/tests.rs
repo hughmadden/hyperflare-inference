@@ -5073,6 +5073,8 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             core_parameters: Default::default(),
             max_new_tokens,
             reasoning_cut: None,
+            thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+            thinking_loop_close: Vec::new(),
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,

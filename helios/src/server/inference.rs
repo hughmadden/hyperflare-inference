@@ -170,6 +170,7 @@ pub struct Options {
     pub effort: Option<Effort>,
     pub output_limit: Option<u64>,
     pub thinking_budget: Option<ThinkingBudget>,
+    pub thinking_loop_guard: Option<crate::server::ThinkingLoopGuardMode>,
     pub stops: Vec<String>,
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,

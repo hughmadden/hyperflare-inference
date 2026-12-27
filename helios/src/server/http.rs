@@ -608,6 +608,17 @@ pub(super) async fn start_generation(
                 decoded.request.options.thinking_budget.or(prepare_state
                     .thinking_token_budget
                     .map(|tokens| super::inference::ThinkingBudget::Required(u64::from(tokens))));
+            decoded.request.options.thinking_loop_guard = decoded
+                .request
+                .options
+                .thinking_loop_guard
+                .or_else(|| {
+                    prepare_state
+                        .alias_thinking_loop_guards
+                        .get(&response_model)
+                        .copied()
+                })
+                .or(Some(prepare_state.thinking_loop_guard));
         }
         let size = decoded
             .request

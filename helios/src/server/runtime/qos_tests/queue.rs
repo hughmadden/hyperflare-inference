@@ -114,6 +114,7 @@ fn a_managed_burst_can_use_all_native_permits_while_the_worker_is_busy() {
         false,
         None,
         true,
+        true,
         move |manifest, _| {
             Ok((
                 BlockingParkExecutor {

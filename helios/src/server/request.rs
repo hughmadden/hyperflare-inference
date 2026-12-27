@@ -796,6 +796,38 @@ fn prepare_inference_inner(
     } else {
         None
     };
+    let thinking_loop_guard = opts
+        .thinking_loop_guard
+        .unwrap_or(super::ThinkingLoopGuardMode::Off);
+    let thinking_loop_close = if thinking_loop_guard.is_close()
+        && (!thinking_loop_guard.greedy_only() || sampling.temperature == 0.0)
+    {
+        if let Some(output) = output.as_ref() {
+            let skip = output.content.start == crate::output::tagged::OutputStart::Content
+                && (config.contract.frontend.reasoning.is_none() || prompt_closed_reasoning);
+            let close = if skip {
+                None
+            } else {
+                thinking_budget_close(frontend, config, output.content.start)?
+            };
+            if let Some(close) = close {
+                let mut tokens = vec![close];
+                if grammar.is_none() {
+                    let tail = output.reasoning_close_tail();
+                    if !tail.is_empty() {
+                        tokens.extend(tail);
+                    }
+                }
+                tokens
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let ignore_eos = opts.ignore_eos;
     if ignore_eos && grammar.is_some() {
         return Err("structured output cannot ignore end-of-sequence tokens".into());
@@ -927,6 +959,8 @@ fn prepare_inference_inner(
             core_parameters,
             max_new_tokens,
             reasoning_cut,
+            thinking_loop_guard,
+            thinking_loop_close,
             stop_sequences,
             stop_strings,
             grammar,
@@ -2701,6 +2735,8 @@ mod tests {
                 core_parameters: Default::default(),
                 max_new_tokens: 16,
                 reasoning_cut: None,
+                thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+                thinking_loop_close: Vec::new(),
                 stop_sequences: Vec::new(),
                 stop_strings: Vec::new(),
                 grammar: None,

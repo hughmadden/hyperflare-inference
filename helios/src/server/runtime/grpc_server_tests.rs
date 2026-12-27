@@ -258,6 +258,7 @@ async fn spawn_grpc_http_server_with_admin(
         tap_hub: crate::server::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(
@@ -306,6 +307,8 @@ async fn spawn_grpc_http_server_with_admin(
         continuations,
         served_names: served_names.clone(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,
@@ -3929,6 +3932,7 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         tap_hub: crate::server::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(
@@ -4001,6 +4005,8 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         continuations,
         served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,

@@ -235,6 +235,8 @@ impl Fixture {
             core_parameters: Default::default(),
             max_new_tokens: limit,
             reasoning_cut: None,
+            thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+            thinking_loop_close: Vec::new(),
             stop_sequences: vec![],
             stop_strings: vec![],
             logprobs: false,
@@ -5064,6 +5066,7 @@ fn group_runtime(
             tap_hub: super::super::observatory::TapHub::new(),
             engram_overlays: Vec::new(),
             engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
         },
         receiver,
     )
@@ -5666,6 +5669,7 @@ fn http_state_for_manifest(
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
@@ -5718,6 +5722,8 @@ fn http_state_for_manifest(
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
             served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,
@@ -8552,6 +8558,8 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         core_parameters: Default::default(),
         max_new_tokens: 4,
         reasoning_cut: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        thinking_loop_close: Vec::new(),
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -16655,6 +16663,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     };
 
     // Running is healthy in both awake and paused checks.
@@ -16902,6 +16911,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     model.attach_sleep_controller(mock_sleep.clone());
     let aliases = super::super::models::ModelAliases::empty_for_test(
@@ -16948,6 +16958,8 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
             served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
@@ -17300,6 +17312,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     model.attach_sleep_controller(faulty.clone());
     let aliases = super::super::models::ModelAliases::empty_for_test(
@@ -17346,6 +17359,8 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
             served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
@@ -17818,6 +17833,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -17854,6 +17870,8 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
         served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
@@ -18188,6 +18206,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -18224,6 +18243,8 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
         served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
@@ -18388,6 +18409,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -18441,6 +18463,8 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
         served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
@@ -19024,6 +19048,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         tap_hub: super::super::observatory::TapHub::new(),
         engram_overlays: Vec::new(),
         engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -19078,6 +19103,8 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
         served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
@@ -19703,6 +19730,7 @@ impl ControlledWakeHarness {
             tap_hub: super::super::observatory::TapHub::new(),
             engram_overlays: Vec::new(),
             engram_tables: Vec::new(),
+        lora_span_decode_skip: true,
         });
         model.attach_sleep_controller(mock.clone());
 
@@ -19739,6 +19767,8 @@ impl ControlledWakeHarness {
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
             served_names: Vec::new(),
             thinking_token_budget: None,
+            thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+            alias_thinking_loop_guards: std::collections::BTreeMap::new(),
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model: "test-model".into(),
@@ -22865,6 +22895,8 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         core_parameters: Default::default(),
         max_new_tokens: max_new,
         reasoning_cut: None,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        thinking_loop_close: Vec::new(),
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -26196,5 +26228,766 @@ fn lora_global_active_failed_submit_and_rank_upload_reset() {
             ],
         )
         .unwrap();
+    assert_eq!(worker.lora_global_active_gpu, None);
+}
+
+/// `W4A-P2-02`: Verify `ThinkingLoopGuardMode::Close` mid-burst injects `</think>`,
+/// truncates trailing burst tokens via `guard_parked_mask`, preserves exact `generated_tokens`
+/// without double-counting, disables host copy-drafting across readmission, resumes answer
+/// generation, and increments `thinking_loop_guard_closes`.
+#[test]
+fn thinking_loop_guard_close_mid_burst_injects_close_disables_copy_and_preserves_counts() {
+    use crate::execution::TokenVector;
+    use crate::model::contract::{
+        CopyProposalCapability, GraphOperation, InputIndexing, ValueSource,
+    };
+    use crate::server::ThinkingLoopGuardMode;
+    use crate::server::protocol::Protocol;
+    use serde_json::json;
+
+    let mut fixture = Fixture::reasoning();
+    fixture.config.sampling_ranges.temperature =
+        Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+    fixture.config.prepared_sequence_tokens = 1024;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_fixed_width = Some(8);
+    fixture.config.completion_token_capacity = 16;
+    for graph in &mut fixture.config.contract.graphs {
+        if graph.kind == GraphOperation::Speculative
+            && graph
+                .graph
+                .rsplit('-')
+                .next()
+                .and_then(|width| width.parse::<usize>().ok())
+                .is_some_and(|width| width > 1)
+        {
+            graph.copy_proposals = Some(CopyProposalCapability {
+                copy_only: false,
+                stochastic_exact: true,
+            });
+            for (name, source) in [
+                ("copy_token_ids", ValueSource::CopyTokenIds),
+                ("copy_token_count", ValueSource::CopyTokenCount),
+                ("copy_expected_consumed", ValueSource::CopyConsumedTokens),
+                ("copy_generation", ValueSource::CopyGeneration),
+            ] {
+                graph.inputs.push(crate::model::testing::binding(
+                    name,
+                    source,
+                    InputIndexing::RequestRow,
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+
+    let body = json!({
+        "messages": [{"role": "user", "content": "a"}],
+        "max_tokens": 200,
+        "temperature": 0.0,
+        "thinking_loop_guard": "close",
+        "add_generation_prompt": true,
+    });
+    let (mut incoming, mut generation, mut decoder, prompt_tokens) =
+        prepared_budget_request(&fixture, Protocol::Chat, body);
+    assert_eq!(
+        incoming.prompt.thinking_loop_guard,
+        ThinkingLoopGuardMode::Close
+    );
+    let close_tok = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+    let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+    let tok_c = fixture.frontend.tokenizer().token_to_id("c").unwrap();
+    let tok_d = fixture.frontend.tokenizer().token_to_id("d").unwrap();
+    let eos = fixture.config.eos_token_ids[0];
+    assert_eq!(incoming.prompt.thinking_loop_close, vec![close_tok]);
+    assert_eq!(incoming.prompt.max_new_tokens, 200);
+    // Ensure channel has enough capacity for 200+ events.
+    let (events_tx, events_rx) = async_mpsc::channel(512);
+    incoming.events = events_tx;
+    generation.events = events_rx;
+
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let copy_graphs = crate::model::copy_graphs_with_manifest(&fixture.config, &manifest).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker
+        .scheduler
+        .enable_speculation(&fixture.config.speculative_widths)
+        .unwrap();
+    worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
+    worker.scheduler.configure_copy_graphs(copy_graphs).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    let mut sequence = 0u64;
+    let mut drive_tokens = |worker: &mut Worker<'_>, tokens: &[u32], finish: bool, require_spec_burst: bool| {
+        let mut cursor = 0usize;
+        while cursor < tokens.len() {
+            let step = worker.plan().unwrap().0.expect("planned step");
+            sequence += 1;
+            let fence = Fence(sequence);
+            worker.scheduler.commit(&step, fence).unwrap();
+            let lane = &step.lanes[0];
+            let slot = lane.request.slot as usize;
+            let live = worker.scheduler.request(lane.request).unwrap();
+            let live_prompt = live.prompt_tokens;
+            let live_consumed = live.consumed_tokens as i64;
+            let live_generated = live.generated_tokens as i64;
+            if matches!(step.kind, GraphKind::Init | GraphKind::Snapshot | GraphKind::Restore) {
+                let frame = completion(worker, &step, sequence, None);
+                worker.complete(step.kind, frame).unwrap();
+                worker.publish().unwrap();
+                continue;
+            }
+            if step.kind.is_prefill() && (lane.start_position as usize + lane.tokens) < live_prompt {
+                let frame = completion(worker, &step, sequence, None);
+                worker.complete(step.kind, frame).unwrap();
+                worker.publish().unwrap();
+                continue;
+            }
+            if step.kind == GraphKind::Speculative {
+                let chunk = &tokens[cursor..];
+                cursor = tokens.len();
+                let mut frame =
+                    completion(worker, &step, sequence, Some(*chunk.last().unwrap()));
+                let rec = &mut frame.records[slot];
+                rec.consumed_tokens = live_consumed + chunk.len() as i64;
+                rec.generated_tokens = live_generated + chunk.len() as i64;
+                if finish {
+                    rec.status = 2;
+                }
+                let mut vec_tokens = vec![-1i64; 8];
+                for (i, &t) in chunk.iter().enumerate() {
+                    vec_tokens[i] = t as i64;
+                }
+                rec.vector = Some(TokenVector {
+                    emitted_count: chunk.len() as i64,
+                    offered_drafts: chunk.len().saturating_sub(1) as i64,
+                    accepted_drafts: chunk.len().saturating_sub(1) as i64,
+                    verification_width: 8,
+                    draft_cache_consumed: live_consumed + chunk.len() as i64 - 1,
+                    tokens: vec_tokens,
+                    ..Default::default()
+                });
+                worker.complete(step.kind, frame).unwrap();
+                worker.publish().unwrap();
+            } else {
+                assert!(
+                    !require_spec_burst,
+                    "expected Speculative burst step, got {:?}",
+                    step.kind
+                );
+                let tok = tokens[cursor];
+                cursor += 1;
+                let mut frame = completion(worker, &step, sequence, Some(tok));
+                let rec = &mut frame.records[slot];
+                rec.generated_tokens = live_generated + 1;
+                if finish && cursor == tokens.len() {
+                    rec.status = 2;
+                }
+                worker.complete(step.kind, frame).unwrap();
+                worker.publish().unwrap();
+            }
+        }
+    };
+
+    // Feed 124 repeating 'b' tokens inside <think>.
+    for _ in 0..31 {
+        drive_tokens(&mut worker, &[tok_b, tok_b, tok_b, tok_b], false, false);
+    }
+    assert!(worker.parked.is_empty());
+    assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+
+    // Next burst is a single Speculative step with 4 more 'b' tokens (reaching 128 -> trigger!)
+    // followed by 2 trailing speculative tokens [tok_c, tok_d] that MUST be truncated by
+    // guard_parked_mask.
+    drive_tokens(
+        &mut worker,
+        &[tok_b, tok_b, tok_b, tok_b, tok_c, tok_d],
+        false,
+        true,
+    );
+
+    let (mut emitted_tokens, finished_early, _) = budget_events(&mut generation);
+    assert!(finished_early.is_empty());
+    assert_eq!(emitted_tokens.len(), 129);
+    assert!(emitted_tokens[..128].iter().all(|&t| t == tok_b));
+    assert_eq!(emitted_tokens[128], close_tok);
+    assert!(!emitted_tokens.contains(&tok_c));
+    assert!(!emitted_tokens.contains(&tok_d));
+
+    // Metrics updated & Prometheus exposition includes the new counters.
+    let snap = worker.metrics.snapshot(false);
+    assert_eq!(snap.thinking_loop_guard_closes, 1);
+    assert_eq!(snap.thinking_loop_guard_dampens, 0);
+    let prom = worker.metrics.render();
+    assert!(prom.contains("flare_thinking_loop_guard_closes_total 1\n"));
+    assert!(prom.contains("flare_thinking_loop_guard_dampens_total 0\n"));
+
+    // Request is parked with exact token history (128 'b' + </think>, no trailing c/d),
+    // exact carried.generated_tokens = 129 (zero double count), and remaining = 71.
+    assert_eq!(worker.parked.len(), 1);
+    {
+        let (parked_inc, parked) = worker.parked.front().unwrap();
+        assert_eq!(parked_inc.prompt.tokens.len(), prompt_tokens + 129);
+        assert_eq!(*parked_inc.prompt.tokens.last().unwrap(), close_tok);
+        assert!(parked_inc.prompt.tokens[prompt_tokens..prompt_tokens + 128]
+            .iter()
+            .all(|&t| t == tok_b));
+        assert_eq!(parked_inc.prompt.max_new_tokens, 71);
+        assert_eq!(parked.carried.generated_tokens, 129);
+        assert!(!parked.in_thinking);
+        assert!(!parked.loop_in_thinking);
+        assert!(parked.loop_guard.as_ref().unwrap().is_triggered());
+    }
+
+    // Readmit and verify copy drafting stays disabled across readmission.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let readmitted_handle = worker.active.iter().flatten().next().unwrap().request;
+    assert!(
+        !worker
+            .scheduler
+            .disable_copy_for_request(readmitted_handle)
+            .unwrap(),
+        "copy drafting must remain disabled on the readmitted handle after loop guard trigger"
+    );
+
+    // Resume and emit the final answer [c, d, eos].
+    drive_tokens(&mut worker, &[tok_c, tok_d, eos], true, false);
+    let (tail, finished, _) = budget_events(&mut generation);
+    emitted_tokens.extend(tail);
+    assert_eq!(finished, vec![(prompt_tokens, 132, "stop")]);
+
+    let mut acc = crate::server::output::Accumulator::new("loop".into());
+    for tok in emitted_tokens {
+        acc.apply(decoder.push(tok).unwrap()).unwrap();
+    }
+    acc.apply(decoder.finish(crate::output::Termination::Eos).unwrap())
+        .unwrap();
+    acc.finish().unwrap();
+    assert_eq!(acc.message()["reasoning_content"], "b".repeat(128));
+    assert_eq!(acc.message()["content"], "cd");
+}
+
+/// `W4A-P2-02`: Verify `DampenCopy` disables copy drafting without injecting `</think>`,
+/// `GreedyClose` stays inert when `temperature > 0.0`, and `Close` folds `reasoning_cut.after`.
+#[test]
+fn thinking_loop_guard_dampen_copy_and_greedy_close_modes() {
+    use crate::model::contract::{
+        CopyProposalCapability, GraphOperation, InputIndexing, ValueSource,
+    };
+    use crate::server::ThinkingLoopGuardMode;
+    use crate::server::protocol::Protocol;
+    use serde_json::json;
+
+    let make_fixture = || {
+        let mut fixture = Fixture::reasoning();
+        fixture.config.sampling_ranges.temperature =
+            Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+        fixture.config.prepared_sequence_tokens = 1024;
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.completion_token_capacity = 16;
+        for graph in &mut fixture.config.contract.graphs {
+            if graph.kind == GraphOperation::Speculative
+                && graph
+                    .graph
+                    .rsplit('-')
+                    .next()
+                    .and_then(|width| width.parse::<usize>().ok())
+                    .is_some_and(|width| width > 1)
+            {
+                graph.copy_proposals = Some(CopyProposalCapability {
+                    copy_only: false,
+                    stochastic_exact: true,
+                });
+                for (name, source) in [
+                    ("copy_token_ids", ValueSource::CopyTokenIds),
+                    ("copy_token_count", ValueSource::CopyTokenCount),
+                    ("copy_expected_consumed", ValueSource::CopyConsumedTokens),
+                    ("copy_generation", ValueSource::CopyGeneration),
+                ] {
+                    graph.inputs.push(crate::model::testing::binding(
+                        name,
+                        source,
+                        InputIndexing::RequestRow,
+                        0,
+                        0,
+                    ));
+                }
+            }
+        }
+        fixture
+    };
+
+    // 1. DampenCopy disables copy drafting without injecting tokens or parking.
+    {
+        let fixture = make_fixture();
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let close_tok = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 160,
+            "temperature": 0.0,
+            "thinking_loop_guard": "dampen-copy",
+            "add_generation_prompt": true,
+        });
+        let (mut incoming, mut generation, _, _) =
+            prepared_budget_request(&fixture, Protocol::Chat, body);
+        let (events_tx, events_rx) = async_mpsc::channel(512);
+        incoming.events = events_tx;
+        generation.events = events_rx;
+        assert_eq!(
+            incoming.prompt.thinking_loop_guard,
+            ThinkingLoopGuardMode::DampenCopy
+        );
+        assert!(incoming.prompt.thinking_loop_close.is_empty());
+
+        let manifest = crate::model::testing::manifest(&fixture.config);
+        let copy_graphs =
+            crate::model::copy_graphs_with_manifest(&fixture.config, &manifest).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.scheduler.configure_copy_graphs(copy_graphs).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active.iter().flatten().next().unwrap().request;
+
+        // Feed 130 tokens (> 128 so loop guard fires) and check copy is disabled mid-request!
+        let mut sequence = 0u64;
+        for _ in 0..130 {
+            loop {
+                let step = worker.plan().unwrap().0.expect("step");
+                sequence += 1;
+                worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+                let lane = &step.lanes[0];
+                let live = worker.scheduler.request(lane.request).unwrap();
+                let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                    || (step.kind == GraphKind::Prefill
+                        && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+                let frame = completion(&worker, &step, sequence, generates.then_some(tok_b));
+                worker.complete(step.kind, frame).unwrap();
+                worker.publish().unwrap();
+                if generates {
+                    break;
+                }
+            }
+        }
+        assert!(worker.parked.is_empty());
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_dampens, 1);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+        assert!(
+            !worker.scheduler.disable_copy_for_request(handle).unwrap(),
+            "DampenCopy must disable copy drafting on the live request"
+        );
+        // Finish remaining 30 tokens normally.
+        budget_pass(&mut worker, &mut sequence, &vec![tok_b; 30]);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert_eq!(tokens.len(), 160);
+        assert!(!tokens.contains(&close_tok));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].1, 160);
+    }
+
+    // 2. GreedyClose stays completely inert when temperature > 0.0.
+    {
+        let fixture = make_fixture();
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let close_tok = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 160,
+            "temperature": 0.7,
+            "thinking_loop_guard": "greedy-close",
+            "add_generation_prompt": true,
+        });
+        let (mut incoming, mut generation, _, _) =
+            prepared_budget_request(&fixture, Protocol::Chat, body);
+        let (events_tx, events_rx) = async_mpsc::channel(512);
+        incoming.events = events_tx;
+        generation.events = events_rx;
+        assert_eq!(
+            incoming.prompt.thinking_loop_guard,
+            ThinkingLoopGuardMode::GreedyClose
+        );
+        assert!(incoming.prompt.thinking_loop_close.is_empty());
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(
+            worker.active.iter().flatten().next().unwrap().loop_guard.is_none(),
+            "GreedyClose must not arm detector when temperature > 0.0"
+        );
+
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &vec![tok_b; 160]);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert_eq!(tokens.len(), 160);
+        assert!(!tokens.contains(&close_tok));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_dampens, 0);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+    }
+
+    // 3. Close + thinking_token_budget folds reasoning_cut.after into remaining budget cleanly.
+    {
+        let fixture = make_fixture();
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let close_tok = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 200,
+            "thinking_token_budget": 150,
+            "temperature": 0.0,
+            "thinking_loop_guard": "greedy-close",
+            "add_generation_prompt": true,
+        });
+        let (mut incoming, mut generation, _, _) =
+            prepared_budget_request(&fixture, Protocol::Chat, body);
+        let (events_tx, events_rx) = async_mpsc::channel(512);
+        incoming.events = events_tx;
+        generation.events = events_rx;
+        assert_eq!(incoming.prompt.max_new_tokens, 150);
+        assert_eq!(incoming.prompt.reasoning_cut.as_ref().unwrap().after, 50);
+        assert_eq!(incoming.prompt.thinking_loop_close, vec![close_tok]);
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &vec![tok_b; 128]);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert!(finished.is_empty());
+        assert_eq!(tokens.len(), 129);
+        assert_eq!(tokens[128], close_tok);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 1);
+        assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, 0);
+        let (parked_inc, parked) = worker.parked.front().unwrap();
+        assert!(parked_inc.prompt.reasoning_cut.is_none());
+        assert!(parked.reasoning.is_none());
+        // Total budget preserved: 129 emitted + 71 remaining = 200.
+        assert_eq!(parked.carried.generated_tokens, 129);
+        assert_eq!(parked_inc.prompt.max_new_tokens, 71);
+    }
+}
+
+/// `W4A-P2-02`: Verify HTTP precedence `request JSON > alias override > server default`
+/// and that raw Completions ignores server/alias thinking_loop_guard defaults.
+#[tokio::test]
+async fn http_thinking_loop_guard_precedence_request_over_alias_over_server() {
+    use super::super::http;
+    use crate::server::ThinkingLoopGuardMode;
+    use axum::extract::State;
+    use serde_json::json;
+
+    for (path, alias_override, req_override, expected) in [
+        (
+            "/v1/chat/completions",
+            None,
+            None,
+            ThinkingLoopGuardMode::DampenCopy,
+        ),
+        (
+            "/v1/chat/completions",
+            Some(ThinkingLoopGuardMode::GreedyClose),
+            None,
+            ThinkingLoopGuardMode::GreedyClose,
+        ),
+        (
+            "/v1/chat/completions",
+            Some(ThinkingLoopGuardMode::GreedyClose),
+            Some("off"),
+            ThinkingLoopGuardMode::Off,
+        ),
+        (
+            "/v1/chat/completions",
+            Some(ThinkingLoopGuardMode::DampenCopy),
+            Some("close"),
+            ThinkingLoopGuardMode::Close,
+        ),
+        (
+            "/v1/completions",
+            Some(ThinkingLoopGuardMode::Close),
+            None,
+            ThinkingLoopGuardMode::Off,
+        ),
+    ] {
+        let fixture = Fixture::reasoning();
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let mut state = http_state_for(fixture, sender, None, &[]);
+        {
+            let st = Arc::get_mut(&mut state).unwrap();
+            st.thinking_loop_guard = ThinkingLoopGuardMode::DampenCopy;
+            if let Some(mode) = alias_override {
+                st.alias_thinking_loop_guards
+                    .insert("qwen-worker-phases".to_owned(), mode);
+            }
+        }
+        let mut body = json!({
+            "model": "qwen-worker-phases",
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "add_generation_prompt": true,
+        });
+        if path == "/v1/completions" {
+            body["prompt"] = json!("a");
+        } else {
+            body["messages"] = json!([{"role": "user", "content": "a"}]);
+            if let Some(req_mode) = req_override {
+                body["thinking_loop_guard"] = json!(req_mode);
+            }
+        }
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(http::generate(State(state), request));
+        let incoming = tokio::task::spawn_blocking(move || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .into_text()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            incoming[0].prompt.thinking_loop_guard, expected,
+            "path={path}, alias={alias_override:?}, req={req_override:?}"
+        );
+        response.abort();
+    }
+}
+
+/// `W5-NIT-02 (1)`: Verify `step_needs_lora` skips global LoRA on pure `Decode`/`Speculative`
+/// steps once all untrusted spans have been prefilled when `lora_span_decode_skip == true`,
+/// stays enabled on `Prefill`/`Resume`/in-span or when `lora_span_decode_skip == false`, and
+/// stays unconditionally enabled whenever global `lora_scale != 0.0`.
+#[test]
+fn lora_span_decode_skip_gates_pure_decode_past_max_span_end() {
+    let fixture = Fixture::new();
+    let mut exec = TimingStubExecutor::new(&fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, _gen) = fixture.incoming(vec![1, 2, 3, 4], 8);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, exec.manifest()).unwrap());
+    assert!(worker.lora_span_decode_skip, "default must be true");
+    let _ = worker.admit().unwrap();
+
+    // Advance Init -> Prefill.
+    submit_and_complete(&mut worker, &mut exec, GraphKind::Init, None);
+    let prefill_step = worker.plan().unwrap().0.expect("prefill step");
+    assert!(prefill_step.kind.is_text_forward());
+    let lane = &prefill_step.lanes[0];
+    let slot = lane.request.slot as usize;
+    let handle = lane.request;
+
+    // Configure span-only LoRA covering [1, 3).
+    {
+        let active = worker.active[slot].as_mut().unwrap();
+        active.incoming.prompt.core_parameters = [
+            ("span_lora_slot".to_owned(), 1.0),
+            ("span_lora_scale".to_owned(), 1.0),
+        ]
+        .into_iter()
+        .collect();
+        active.incoming.prompt.untrusted_spans = vec![[1, 3]];
+    }
+
+    // Prefill step: must need LoRA.
+    assert!(worker.step_needs_lora(&prefill_step));
+
+    // Synthetic Decode BEFORE consumed_tokens reaches max_span_end (consumed_tokens == 0 < 3):
+    // must still return true even if start_position >= 3.
+    let mut synth_decode: ScheduledStep = (*prefill_step).clone();
+    synth_decode.kind = GraphKind::Decode;
+    synth_decode.lanes[0].start_position = 4;
+    synth_decode.lanes[0].tokens = 1;
+    assert!(worker.step_needs_lora(&synth_decode));
+
+    // Complete prefill (consumed_tokens = 4 >= max_span_end = 3).
+    worker.scheduler.commit(&prefill_step, Fence(10)).unwrap();
+    let frame = completion(&worker, &prefill_step, 10, Some(2));
+    worker.complete(prefill_step.kind, frame).unwrap();
+    assert_eq!(worker.scheduler.request(handle).unwrap().consumed_tokens, 4);
+
+    // Pure Decode at start_position=4 >= max_span_end=3 with consumed_tokens=4 >= 3 -> false!
+    assert!(!worker.step_needs_lora(&synth_decode));
+
+    // Pure Speculative past max_span_end -> false!
+    let mut synth_spec = synth_decode.clone();
+    synth_spec.kind = GraphKind::Speculative;
+    assert!(!worker.step_needs_lora(&synth_spec));
+
+    // In-span Decode (start_position=2 < max_span_end=3) -> true!
+    let mut in_span_decode = synth_decode.clone();
+    in_span_decode.lanes[0].start_position = 2;
+    assert!(worker.step_needs_lora(&in_span_decode));
+
+    // Resume past max_span_end -> true (Resume is not pure Decode/Speculative)!
+    let mut synth_resume = synth_decode.clone();
+    synth_resume.kind = GraphKind::Resume;
+    assert!(worker.step_needs_lora(&synth_resume));
+
+    // With lora_span_decode_skip == false -> pure Decode returns true (prior behavior)!
+    worker.lora_span_decode_skip = false;
+    assert!(worker.step_needs_lora(&synth_decode));
+    assert!(worker.step_needs_lora(&synth_spec));
+    worker.lora_span_decode_skip = true;
+
+    // With global LoRA (lora_slot=0, lora_scale=1.0) -> pure Decode/Speculative STILL true!
+    worker.active[slot]
+        .as_mut()
+        .unwrap()
+        .incoming
+        .prompt
+        .core_parameters
+        .extend([("lora_slot".to_owned(), 0.0), ("lora_scale".to_owned(), 1.0)]);
+    assert!(worker.step_needs_lora(&synth_decode));
+    assert!(worker.step_needs_lora(&synth_spec));
+}
+
+/// `W5-NIT-02 (2)`: Verify rank-0 `Error::Admission` rollback during sleep after `sleep_peers`
+/// and `wake_peers` resets `untrusted_slot_active`, `untrusted_global_active`, and
+/// `lora_global_active_gpu`.
+#[test]
+fn sleep_rollback_resets_untrusted_and_lora_global_active_caches() {
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::time::Duration;
+
+    struct RejectingSleepController;
+    impl SleepController for RejectingSleepController {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            Err(Error::admission(
+                AdmissionError::Capacity,
+                "simulated rank-0 sleep rollback",
+            ))
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+    }
+
+    struct PeerSleepExecutor {
+        manifest: ExecutionManifest,
+        woke_peers: bool,
+    }
+    impl RuntimeExecutor for PeerSleepExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn sleep_peers(
+            &mut self,
+            level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<SleepOutcome>> {
+            Ok(Some(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1 << 20,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            }))
+        }
+        fn wake_peers(
+            &mut self,
+            _level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<WakeOutcome>> {
+            self.woke_peers = true;
+            Ok(Some(WakeOutcome {
+                restored_bytes: 1 << 20,
+            }))
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities(&fixture.config),
+    )
+    .unwrap();
+    let (_tx, rx) = mpsc::channel();
+    let (_atx, arx) = mpsc::channel();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        rx,
+        arx,
+        Arc::new(Mutex::new(Some(Arc::new(RejectingSleepController)))),
+        Arc::new(Mutex::new(SleepStatus::default())),
+        4,
+    );
+    worker.untrusted_slot_active.fill(true);
+    worker.untrusted_global_active = true;
+    worker.lora_global_active_gpu = Some(true);
+
+    let mut executor = PeerSleepExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        woke_peers: false,
+    };
+    let err = worker
+        .handle_sleep_inner(&mut executor, SleepLevel::Level1, Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(err, Error::Admission(_)), "unexpected error: {err}");
+    assert!(executor.woke_peers, "peers must be woken on rollback");
+    assert!(
+        worker.untrusted_slot_active.iter().all(|&active| !active),
+        "untrusted_slot_active must reset to false on rollback"
+    );
+    assert!(!worker.untrusted_global_active);
     assert_eq!(worker.lora_global_active_gpu, None);
 }

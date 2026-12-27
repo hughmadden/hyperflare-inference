@@ -44,6 +44,8 @@ pub struct Prompt {
     pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
+    pub thinking_loop_guard: super::ThinkingLoopGuardMode,
+    pub thinking_loop_close: Vec<u32>,
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
@@ -1345,6 +1347,10 @@ struct Active<'a> {
     async_grammar: bool,
     /// Tracks whether this request is currently inside a reasoning span for live tap metadata.
     in_thinking: bool,
+    /// Optional thinking-channel repetition loop detector, active when configured.
+    loop_guard: Option<super::loop_guard::ThinkingLoopDetector>,
+    /// Per-token reasoning state tracked inside `complete_with_executor` for `loop_guard`.
+    loop_in_thinking: bool,
 }
 
 /// Output accounting retained across admissions.
@@ -1429,6 +1435,8 @@ struct Parked<'a> {
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     in_thinking: bool,
+    loop_guard: Option<super::loop_guard::ThinkingLoopDetector>,
+    loop_in_thinking: bool,
 }
 
 fn emit_stop_output(incoming: &Incoming, emit: qos::StopEmit) {
@@ -1876,6 +1884,7 @@ pub struct ModelRuntime {
     tap_hub: Arc<super::observatory::TapHub>,
     engram_overlays: Vec<Arc<crate::engram::EngramOverlayHandle>>,
     engram_tables: Vec<super::overlays::EngramTableSummary>,
+    lora_span_decode_skip: bool,
 }
 
 /// Collect unique local Engram overlay handles and deduplicated logical table summaries across
@@ -2260,6 +2269,7 @@ impl ModelRuntime {
                 log_to_stderr,
                 graph_cost_cache,
                 false,
+                true,
             )
         }
     }
@@ -2277,6 +2287,7 @@ impl ModelRuntime {
         log_to_stderr: bool,
         graph_cost_cache: Option<super::GraphCostCacheLocation>,
         managed_qos: bool,
+        lora_span_decode_skip: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
         #[cfg(all(feature = "runtime-core", target_os = "linux"))]
         let graph_cost_cache = match &peers {
@@ -2323,6 +2334,7 @@ impl ModelRuntime {
             log_to_stderr,
             graph_cost_cache,
             managed_qos,
+            lora_span_decode_skip,
             move |manifest, worker_metrics| {
                 validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())?;
                 // Open the host prefix store before RankExecutor::new starts any
@@ -2414,6 +2426,7 @@ impl ModelRuntime {
             false,
             None,
             false,
+            true,
             move |manifest, _| Ok((make_executor(manifest)?, None, std::time::Duration::ZERO)),
         )
     }
@@ -2436,6 +2449,7 @@ impl ModelRuntime {
         log_to_stderr: bool,
         graph_cost_cache: Option<(super::GraphCostCacheLocation, Vec<i32>)>,
         managed_qos: bool,
+        lora_span_decode_skip: bool,
         make_executor: F,
     ) -> std::result::Result<Self, super::StartFailure>
     where
@@ -2754,6 +2768,7 @@ impl ModelRuntime {
                 .and_then(|g| g.tap);
                 worker.think_delimiters =
                     super::observatory::resolve_think_token_ids(&frontend, &worker_config);
+                worker.lora_span_decode_skip = lora_span_decode_skip;
                 if managed_qos {
                     worker.qos = Some(qos::QosState::default());
                     worker.attach_active_vips(&worker_active_vips);
@@ -2873,6 +2888,7 @@ impl ModelRuntime {
                 tap_hub,
                 engram_overlays,
                 engram_tables,
+                lora_span_decode_skip,
             }),
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
@@ -2897,6 +2913,10 @@ impl ModelRuntime {
                 })
             }
         }
+    }
+
+    pub fn lora_span_decode_skip(&self) -> bool {
+        self.lora_span_decode_skip
     }
 
     pub fn supports_diffusion(&self) -> bool {
@@ -3974,6 +3994,9 @@ struct Worker<'a> {
     /// Cached value of `lora_global_active[0]` on GPU; `None` forces the next text-forward step
     /// to emit an inline sync upload.
     lora_global_active_gpu: Option<bool>,
+    /// Skip global LoRA kernel dispatch on pure decode/speculative steps once all untrusted spans
+    /// have been prefilled (default `true`).
+    lora_span_decode_skip: bool,
     /// Highest fence submitted while each slot was active; prevents clearing a slot's
     /// `obs_untrusted_span_counts[slot]` before its final in-flight frame finishes.
     slot_last_submitted_fence: Vec<u64>,
@@ -4164,7 +4187,7 @@ impl<'a> Worker<'a> {
             kv_migration: None,
             tap_hub: super::observatory::TapHub::new(),
             tap_geometry: None,
-            think_delimiters: (None, None),
+            think_delimiters: super::observatory::resolve_think_token_ids(frontend, config),
             observatory_probe_armed: false,
             exclusive_steering_armed: false,
             engram_overlays: Vec::new(),
@@ -4175,6 +4198,7 @@ impl<'a> Worker<'a> {
             untrusted_global_active: false,
             has_lora_global_active: false,
             lora_global_active_gpu: None,
+            lora_span_decode_skip: true,
             slot_last_submitted_fence: vec![0; config.limits.request_capacity()],
             last_completed_fence: 0,
             proactive_demotion_exhausted: false,
@@ -6079,6 +6103,9 @@ impl<'a> Worker<'a> {
                             ),
                         ));
                     }
+                    self.untrusted_slot_active.fill(false);
+                    self.untrusted_global_active = false;
+                    self.lora_global_active_gpu = None;
                 }
                 return Err(err);
             }
@@ -8249,7 +8276,11 @@ impl<'a> Worker<'a> {
                 || incoming.prompt.observatory_flags.disable_speculation
                 || incoming.one_shot_mask.is_some()
                 || incoming.prompt.grammar.is_some()
-                || incoming.prompt.tml_guard.is_some();
+                || incoming.prompt.tml_guard.is_some()
+                || parked
+                    .as_ref()
+                    .and_then(|p| p.loop_guard.as_ref())
+                    .is_some_and(super::loop_guard::ThinkingLoopDetector::is_triggered);
             self.scheduler.configure_request_copy(
                 handle,
                 &incoming.prompt.prediction_tokens,
@@ -8364,6 +8395,15 @@ impl<'a> Worker<'a> {
                             }
                         }
                     };
+                    let initial_in_thinking = super::observatory::compute_in_thinking(
+                        &incoming.prompt.tokens[..consumed.min(incoming.prompt.tokens.len())],
+                        self.think_delimiters.0,
+                        self.think_delimiters.1,
+                    );
+                    let loop_guard = (incoming.prompt.thinking_loop_guard.is_enabled()
+                        && (!incoming.prompt.thinking_loop_guard.greedy_only()
+                            || incoming.prompt.sampling.temperature == 0.0))
+                        .then(super::loop_guard::ThinkingLoopDetector::new);
                     Parked {
                         parked: None,
                         stops,
@@ -8379,11 +8419,9 @@ impl<'a> Worker<'a> {
                             )
                         }),
                         held_logprobs: VecDeque::new(),
-                        in_thinking: super::observatory::compute_in_thinking(
-                            &incoming.prompt.tokens[..consumed.min(incoming.prompt.tokens.len())],
-                            self.think_delimiters.0,
-                            self.think_delimiters.1,
-                        ),
+                        in_thinking: initial_in_thinking,
+                        loop_guard,
+                        loop_in_thinking: initial_in_thinking,
                     }
                 }
             };
@@ -8446,6 +8484,8 @@ impl<'a> Worker<'a> {
                 pending_one_shot_park: None,
                 async_grammar: use_async_grammar,
                 in_thinking: parked.in_thinking,
+                loop_guard: parked.loop_guard,
+                loop_in_thinking: parked.loop_in_thinking,
             });
             if needs_untrusted_sync && slot < self.untrusted_slot_dirty.len() {
                 self.untrusted_slot_dirty[slot] = true;
@@ -9116,8 +9156,10 @@ impl<'a> Worker<'a> {
                         for &tok in &active.incoming.prompt.tokens[start_pos..end_pos] {
                             if think_start == Some(tok) {
                                 active.in_thinking = true;
+                                active.loop_in_thinking = true;
                             } else if think_end == Some(tok) {
                                 active.in_thinking = false;
+                                active.loop_in_thinking = false;
                             }
                         }
                     }
@@ -9155,7 +9197,7 @@ impl<'a> Worker<'a> {
             )?;
         }
         enum GuardAction {
-            Inject(u32),
+            Inject(Vec<u32>),
             Mask(Option<Vec<i32>>),
         }
         struct GuardTransition {
@@ -9186,11 +9228,13 @@ impl<'a> Worker<'a> {
             crate::execution::REQUEST_LANES] =
             std::array::from_fn(|_| crate::grammar_delivery::CommittedTokens::default());
         let mut async_committed_mask = 0u64;
+        let mut guard_parked_mask = 0u64;
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
             positions[slot] += 1;
-            if stopped.contains(&token.request)
+            if (guard_parked_mask & (1u64 << slot)) != 0
+                || stopped.contains(&token.request)
                 || checkpoint_parks.iter().any(|(_, h, _)| *h == token.request)
                 || guard_transitions.iter().any(|t| t.handle == token.request)
             {
@@ -9282,6 +9326,11 @@ impl<'a> Worker<'a> {
                         }
                         request.incoming.observe_token(injected, reused);
                         request.last_token = Some(injected);
+                        if self.think_delimiters.0 == Some(injected) {
+                            request.loop_in_thinking = true;
+                        } else if self.think_delimiters.1 == Some(injected) {
+                            request.loop_in_thinking = false;
+                        }
                         let before = request.incoming.publications.get();
                         emit_stop_output(&request.incoming, emit);
                         if let Some(q) = &request.incoming.qos {
@@ -9330,8 +9379,9 @@ impl<'a> Worker<'a> {
                                 exact_len,
                                 emitted: emitted + 1,
                                 remaining: next_remaining,
-                                action: GuardAction::Inject(injected),
+                                action: GuardAction::Inject(vec![injected]),
                             });
+                            guard_parked_mask |= 1u64 << slot;
                         }
                         continue;
                     }
@@ -9349,6 +9399,7 @@ impl<'a> Worker<'a> {
                             remaining,
                             action: GuardAction::Mask(Some(mask)),
                         });
+                        guard_parked_mask |= 1u64 << slot;
                         continue;
                     }
                     qos::TokenAcceptance::TmlFinished {
@@ -9438,6 +9489,161 @@ impl<'a> Worker<'a> {
                         (stop_matched, terminating_eos)
                     }
                 };
+                if self.think_delimiters.0 == Some(token.token) {
+                    request.loop_in_thinking = true;
+                } else if self.think_delimiters.1 == Some(token.token) {
+                    request.loop_in_thinking = false;
+                }
+                if !stop
+                    && !terminating_eos
+                    && request
+                        .loop_guard
+                        .as_mut()
+                        .is_some_and(|g| g.observe(token.token, request.loop_in_thinking))
+                {
+                    let _ = self.scheduler.disable_copy_for_request(token.request);
+                    let mode = request.incoming.prompt.thinking_loop_guard;
+                    let can_close = mode.is_close()
+                        && !request.incoming.prompt.thinking_loop_close.is_empty()
+                        && !request.async_grammar
+                        && request.incoming.prompt.grammar.is_none()
+                        && !request.incoming.cancelled.load(Ordering::Acquire);
+                    if can_close {
+                        let (live_error, _skipped, emitted, remaining_pass, exact_len) = {
+                            let live = self.scheduler.request(token.request)?;
+                            let (skipped, emitted, remaining_pass, exact_len) = burst_geometry(
+                                live,
+                                slot,
+                                positions[slot],
+                                request.incoming.prompt.max_new_tokens,
+                            );
+                            (live.error_code, skipped, emitted, remaining_pass, exact_len)
+                        };
+                        let close_tokens = request.incoming.prompt.thinking_loop_close.clone();
+                        let budget_after = request
+                            .incoming
+                            .prompt
+                            .reasoning_cut
+                            .as_ref()
+                            .map_or(0, |cut| cut.after);
+                        let total_remaining = remaining_pass.saturating_add(budget_after);
+                        if live_error.is_none()
+                            && total_remaining > close_tokens.len() as u32
+                            && exact_len + close_tokens.len()
+                                < self.config.limits.max_sequence_tokens
+                        {
+                            if request.incoming.prompt.reasoning_cut.take().is_some() {
+                                request.reasoning = None;
+                            }
+                            let publications_before = request.incoming.publications.get();
+                            let mut injected = Vec::with_capacity(close_tokens.len());
+                            let mut stop_on_close = false;
+                            let mut failed_on_close = false;
+                            for ct in close_tokens {
+                                if let Some(guard) = &mut request.incoming.prompt.tml_guard {
+                                    guard.advance_injected(ct);
+                                }
+                                request.incoming.observe_token(ct, reused);
+                                request.last_token = Some(ct);
+                                request.incoming.record.forced_tokens += 1;
+                                match request.emit_output_billable(
+                                    ct,
+                                    &self.config.eos_token_ids,
+                                    None,
+                                    false,
+                                ) {
+                                    Ok((matched, flushed)) => {
+                                        if let Some(q) = &request.incoming.qos {
+                                            qos::add_scope_charge(
+                                                &mut qos_charges,
+                                                &q.grant,
+                                                flushed,
+                                            );
+                                        }
+                                        injected.push(ct);
+                                        if matched {
+                                            stop_on_close = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        request.incoming.fail(error);
+                                        failed_on_close = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if failed_on_close {
+                                stopped.push(token.request);
+                                guard_parked_mask |= 1u64 << slot;
+                                continue;
+                            }
+                            if request.incoming.publications.get() != publications_before {
+                                self.scheduler
+                                    .advance_to(super::observation::monotonic_ns())?;
+                                self.scheduler
+                                    .published_output(token.request, completion.fence)?;
+                            }
+                            if !injected.is_empty() {
+                                request.incoming.record_generated(completed_at_ns);
+                            }
+                            request.in_thinking = false;
+                            request.loop_in_thinking = false;
+                            self.metrics
+                                .thinking_loop_guard_closes
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                            guard_parked_mask |= 1u64 << slot;
+                            if stop_on_close {
+                                let prompt_tokens = request
+                                    .carried
+                                    .prompt_tokens
+                                    .unwrap_or(live_prompt_tokens);
+                                let generated_tokens = request.carried.generated_tokens
+                                    + emitted
+                                    + injected.len() as u32;
+                                request.incoming.emit_finished_with(
+                                    GenerationEvent::Finished {
+                                        prompt_tokens,
+                                        generated_tokens,
+                                        reused_prompt_tokens: reused,
+                                        reason: "stop",
+                                        termination: crate::output::Termination::UserStop,
+                                        stop_sequence: request
+                                            .text_stops
+                                            .as_ref()
+                                            .and_then(|s| s.matched().map(str::to_owned)),
+                                    },
+                                    super::metrics::CompletedRequest {
+                                        prompt_tokens,
+                                        reused_prompt_tokens: reused,
+                                        generated_tokens,
+                                    },
+                                );
+                                stopped.push(token.request);
+                            } else {
+                                let injected_len = injected.len() as u32;
+                                guard_transitions.push(GuardTransition {
+                                    slot,
+                                    handle: token.request,
+                                    exact_len,
+                                    emitted: emitted + injected_len,
+                                    remaining: total_remaining.saturating_sub(injected_len),
+                                    action: GuardAction::Inject(injected),
+                                });
+                            }
+                            continue;
+                        } else {
+                            self.metrics
+                                .thinking_loop_guard_dampens
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        self.metrics
+                            .thinking_loop_guard_dampens
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 if !stop && was_one_shot_mask && !terminating_eos {
                     let live = self.scheduler.request(token.request)?;
                     let (skipped, emitted, remaining, exact_len) = burst_geometry(
@@ -9482,6 +9688,7 @@ impl<'a> Worker<'a> {
                                     remaining,
                                     action: GuardAction::Mask(None),
                                 });
+                                guard_parked_mask |= 1u64 << slot;
                             }
                         }
                     }
@@ -9520,7 +9727,7 @@ impl<'a> Worker<'a> {
             }
         }
         if let Some(controller) = &self.grammar_delivery {
-            let mut mask = async_committed_mask;
+            let mut mask = async_committed_mask & !guard_parked_mask;
             while mask != 0 {
                 let slot = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -9545,8 +9752,8 @@ impl<'a> Worker<'a> {
                 self.scheduler.request(transition.handle)?.tokens()[..transition.exact_len]
                     .to_vec();
             let one_shot_mask = match transition.action {
-                GuardAction::Inject(token) => {
-                    tokens.push(token);
+                GuardAction::Inject(injected_tokens) => {
+                    tokens.extend(injected_tokens);
                     None
                 }
                 GuardAction::Mask(mask) => mask,
@@ -9774,6 +9981,13 @@ impl<'a> Worker<'a> {
                                                 );
                                             }
                                             injected.push(token);
+                                            if self.think_delimiters.0 == Some(token) {
+                                                request.in_thinking = true;
+                                                request.loop_in_thinking = true;
+                                            } else if self.think_delimiters.1 == Some(token) {
+                                                request.in_thinking = false;
+                                                request.loop_in_thinking = false;
+                                            }
                                             if stopped {
                                                 budget_stop = true;
                                                 break;
@@ -10173,6 +10387,8 @@ impl<'a> Worker<'a> {
             held_logprobs: active.held_logprobs,
             reasoning: active.reasoning,
             in_thinking: active.in_thinking,
+            loop_guard: active.loop_guard,
+            loop_in_thinking: active.loop_in_thinking,
             carried: Carried {
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
@@ -10625,7 +10841,7 @@ impl<'a> Worker<'a> {
     }
 
     fn step_needs_lora(&self, step: &ScheduledStep) -> bool {
-        step.lanes.iter().any(|lane| {
+        step.lanes.iter().enumerate().any(|(row, lane)| {
             let Some(active) = self
                 .active
                 .get(lane.request.slot as usize)
@@ -10652,15 +10868,36 @@ impl<'a> Worker<'a> {
             {
                 return true;
             }
-            if active.incoming.prompt.untrusted_spans.is_empty() {
+            let spans = active.incoming.prompt.untrusted_spans.as_slice();
+            if spans.is_empty() {
                 return false;
             }
             let span_slot = param_or_default("span_lora_slot", -1.0);
             let span_scale = param_or_default("span_lora_scale", 0.0);
-            span_slot.is_finite()
+            let span_lora_active = span_slot.is_finite()
                 && span_slot >= 0.0
                 && span_scale.is_finite()
-                && span_scale != 0.0
+                && span_scale != 0.0;
+            if !span_lora_active {
+                return false;
+            }
+            if !self.lora_span_decode_skip {
+                return true;
+            }
+            let max_span_end = spans
+                .iter()
+                .map(|s| u64::from(s[1]))
+                .max()
+                .unwrap_or(0);
+            let skip_pure_decode = matches!(
+                step.lane_kind(row),
+                GraphKind::Decode | GraphKind::Speculative
+            ) && lane.start_position >= max_span_end
+                && self
+                    .scheduler
+                    .request(lane.request)
+                    .is_ok_and(|live| live.consumed_tokens >= max_span_end);
+            !skip_pure_decode
         })
     }
 
@@ -11627,6 +11864,8 @@ impl<'a> Worker<'a> {
                 held_logprobs: active.held_logprobs,
                 reasoning: active.reasoning,
                 in_thinking: active.in_thinking,
+                loop_guard: active.loop_guard,
+                loop_in_thinking: active.loop_in_thinking,
             },
         ));
     }
@@ -12836,6 +13075,8 @@ mod tests {
                 core_parameters: Default::default(),
                 max_new_tokens: 10,
                 reasoning_cut: None,
+                thinking_loop_guard: super::super::ThinkingLoopGuardMode::Off,
+                thinking_loop_close: Vec::new(),
                 stop_sequences: vec![],
                 stop_strings: vec![],
                 logprobs: false,
@@ -13182,6 +13423,8 @@ mod tests {
             pending_one_shot_park: None,
             async_grammar: false,
             in_thinking: false,
+            loop_guard: None,
+            loop_in_thinking: false,
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -13382,6 +13625,8 @@ mod tests {
             pending_one_shot_park: None,
             async_grammar: false,
             in_thinking: false,
+            loop_guard: None,
+            loop_in_thinking: false,
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());

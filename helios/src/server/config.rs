@@ -874,6 +874,62 @@ impl Bootstrap {
             }
             Some(_) => return Err("lora_overlays must be an array".into()),
         };
+        let thinking_loop_guard = match object.get("thinking_loop_guard").filter(|v| !v.is_null()) {
+            None => super::ThinkingLoopGuardMode::Off,
+            Some(Value::String(s)) => s
+                .parse::<super::ThinkingLoopGuardMode>()
+                .map_err(|error| format!("server configuration {error}"))?,
+            Some(_) => {
+                return Err("server configuration thinking_loop_guard must be a string".into());
+            }
+        };
+        let alias_thinking_loop_guards = match object
+            .get("alias_thinking_loop_guards")
+            .filter(|v| !v.is_null())
+        {
+            None => std::collections::BTreeMap::new(),
+            Some(Value::Object(map)) => {
+                let mut parsed = std::collections::BTreeMap::new();
+                for (alias, value) in map {
+                    if alias.trim().is_empty() {
+                        return Err(
+                            "server configuration alias_thinking_loop_guards keys must be nonempty"
+                                .into(),
+                        );
+                    }
+                    let mode = value
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!(
+                                "server configuration alias_thinking_loop_guards.{alias} must be a string"
+                            )
+                        })?
+                        .parse::<super::ThinkingLoopGuardMode>()
+                        .map_err(|error| {
+                            format!(
+                                "server configuration alias_thinking_loop_guards.{alias}: {error}"
+                            )
+                        })?;
+                    parsed.insert(alias.clone(), mode);
+                }
+                parsed
+            }
+            Some(_) => {
+                return Err(
+                    "server configuration alias_thinking_loop_guards must be a JSON object".into(),
+                );
+            }
+        };
+        let lora_span_decode_skip = match object
+            .get("lora_span_decode_skip")
+            .filter(|v| !v.is_null())
+        {
+            None => true,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => {
+                return Err("server configuration lora_span_decode_skip must be boolean".into());
+            }
+        };
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -885,6 +941,7 @@ impl Bootstrap {
             admin_bind,
             lora_dir,
             lora_overlays,
+            lora_span_decode_skip,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -892,6 +949,8 @@ impl Bootstrap {
                     .filter(|&value| value > 0)
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
+            thinking_loop_guard,
+            alias_thinking_loop_guards,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             allowed_origins,
             admin_api_key: Some(optional_text("admin_api_key")?).filter(|key| !key.is_empty()),
@@ -3331,5 +3390,44 @@ mod tests {
                 .to_string();
             assert!(err.contains("loopback"), "{bad_bind}: {err}");
         }
+
+        // thinking_loop_guard, alias_thinking_loop_guards, and lora_span_decode_skip defaults + parsing.
+        let defaults = Bootstrap::load(&base.to_string(), &manifest).unwrap();
+        assert_eq!(
+            defaults.server.thinking_loop_guard,
+            crate::server::ThinkingLoopGuardMode::Off
+        );
+        assert!(defaults.server.alias_thinking_loop_guards.is_empty());
+        assert!(defaults.server.lora_span_decode_skip);
+
+        let mut custom = base.clone();
+        custom["thinking_loop_guard"] = json!("greedy_close");
+        custom["alias_thinking_loop_guards"] = json!({
+            "alias-a": "dampen-copy",
+            "alias-b": "off"
+        });
+        custom["lora_span_decode_skip"] = json!(false);
+        let loaded_custom = Bootstrap::load(&custom.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded_custom.server.thinking_loop_guard,
+            crate::server::ThinkingLoopGuardMode::GreedyClose
+        );
+        assert_eq!(
+            loaded_custom.server.alias_thinking_loop_guards.get("alias-a"),
+            Some(&crate::server::ThinkingLoopGuardMode::DampenCopy)
+        );
+        assert_eq!(
+            loaded_custom.server.alias_thinking_loop_guards.get("alias-b"),
+            Some(&crate::server::ThinkingLoopGuardMode::Off)
+        );
+        assert!(!loaded_custom.server.lora_span_decode_skip);
+
+        let mut bad_guard = base.clone();
+        bad_guard["thinking_loop_guard"] = json!("bogus");
+        assert!(Bootstrap::load(&bad_guard.to_string(), &manifest).is_err());
+
+        let mut bad_skip = base.clone();
+        bad_skip["lora_span_decode_skip"] = json!("yes");
+        assert!(Bootstrap::load(&bad_skip.to_string(), &manifest).is_err());
     }
 }

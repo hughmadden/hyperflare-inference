@@ -991,6 +991,30 @@ pub struct OrbitRun {
     #[arg(long, value_name = "DIR", help_heading = "Serving options")]
     pub lora_dir: Option<PathBuf>,
 
+    /// Thinking-channel repetition loop guard mode (off, dampen-copy, close, greedy-dampen-copy, greedy-close) [default: server.thinking_loop_guard, else off].
+    #[arg(long, value_name = "MODE", help_heading = "Serving options")]
+    pub thinking_loop_guard: Option<flare_helios::server::ThinkingLoopGuardMode>,
+
+    /// Override --thinking-loop-guard for a specific advertised model alias, as ALIAS=MODE; repeatable.
+    #[arg(
+        long,
+        value_name = "ALIAS=MODE",
+        value_parser = flare_helios::server::parse_alias_thinking_loop_guard,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub alias_thinking_loop_guard: Vec<(String, flare_helios::server::ThinkingLoopGuardMode)>,
+
+    /// Skip global LoRA kernel dispatch on pure decode/speculative steps once all untrusted spans have been prefilled [default: true].
+    #[arg(
+        long,
+        value_name = "BOOL",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        help_heading = "Serving options"
+    )]
+    pub lora_span_decode_skip: bool,
+
     /// Dedicated loopback socket address (HOST:PORT, e.g. 127.0.0.1:8001) for /admin/* overlay
     /// endpoints. Rejects non-loopback addresses fail-closed.
     #[arg(
@@ -1125,6 +1149,18 @@ impl OrbitRun {
         if let Some(dir) = &self.lora_dir {
             options.extend(["--lora-dir".into(), dir.display().to_string()]);
         }
+        if let Some(mode) = self.thinking_loop_guard {
+            options.extend(["--thinking-loop-guard".into(), mode.as_cli_str().to_owned()]);
+        }
+        for (alias, mode) in &self.alias_thinking_loop_guard {
+            options.extend([
+                "--alias-thinking-loop-guard".into(),
+                format!("{alias}={}", mode.as_cli_str()),
+            ]);
+        }
+        if !self.lora_span_decode_skip {
+            options.push("--lora-span-decode-skip=false".into());
+        }
         if let Some(addr) = self.admin_bind {
             options.extend(["--admin-bind".into(), addr.to_string()]);
         }
@@ -1199,6 +1235,9 @@ impl OrbitRun {
             model_alias: self.model_alias.clone(),
             lora_overlay: self.lora_overlay.clone(),
             lora_dir: self.lora_dir.clone(),
+            thinking_loop_guard: self.thinking_loop_guard.unwrap_or_default(),
+            alias_thinking_loop_guard: self.alias_thinking_loop_guard.clone(),
+            lora_span_decode_skip: self.lora_span_decode_skip,
             admin_bind: self.admin_bind,
             no_advertise: self.no_advertise,
             qos_verifier_file: self.qos_verifier_file.clone(),
@@ -1371,6 +1410,35 @@ pub struct Run {
     /// Canonicalized root directory allowlisted for path-based POST /admin/loras loads.
     #[arg(long, value_name = "DIR", help_heading = "Serving options")]
     pub lora_dir: Option<PathBuf>,
+
+    /// Thinking-channel repetition loop guard mode (off, dampen-copy, close, greedy-dampen-copy, greedy-close) [default: server.thinking_loop_guard, else off].
+    #[arg(
+        long,
+        value_name = "MODE",
+        default_value_t = flare_helios::server::ThinkingLoopGuardMode::Off,
+        help_heading = "Serving options"
+    )]
+    pub thinking_loop_guard: flare_helios::server::ThinkingLoopGuardMode,
+
+    /// Override --thinking-loop-guard for a specific advertised model alias, as ALIAS=MODE; repeatable.
+    #[arg(
+        long,
+        value_name = "ALIAS=MODE",
+        value_parser = flare_helios::server::parse_alias_thinking_loop_guard,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub alias_thinking_loop_guard: Vec<(String, flare_helios::server::ThinkingLoopGuardMode)>,
+
+    /// Skip global LoRA kernel dispatch on pure decode/speculative steps once all untrusted spans have been prefilled [default: true].
+    #[arg(
+        long,
+        value_name = "BOOL",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        help_heading = "Serving options"
+    )]
+    pub lora_span_decode_skip: bool,
 
     /// Dedicated loopback socket address (HOST:PORT, e.g. 127.0.0.1:8001) for /admin/* overlay
     /// endpoints. Rejects non-loopback addresses fail-closed.
@@ -2056,6 +2124,9 @@ impl Run {
             model_alias: Vec::new(),
             lora_overlay: Vec::new(),
             lora_dir: None,
+            thinking_loop_guard: flare_helios::server::ThinkingLoopGuardMode::Off,
+            alias_thinking_loop_guard: Vec::new(),
+            lora_span_decode_skip: true,
             admin_bind: None,
             no_advertise: false,
             qos_verifier_file: None,
@@ -4195,6 +4266,99 @@ mod tests {
             w[0] == "--lora-overlay"
                 && w[1] == "adapter_a=/tmp/loras/adapter_a,slot=1,scale=0.5,alias=model-adapter-a"
         }));
+    }
+
+    #[test]
+    fn thinking_loop_guard_and_lora_span_decode_skip_parse_forward_and_reject_invalid() {
+        use flare_helios::server::ThinkingLoopGuardMode;
+
+        let defaults = run(&["flare", "run", "model.safetensors"]);
+        assert_eq!(defaults.thinking_loop_guard, ThinkingLoopGuardMode::Off);
+        assert!(defaults.alias_thinking_loop_guard.is_empty());
+        assert!(defaults.lora_span_decode_skip);
+
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--thinking-loop-guard",
+            "greedy_close",
+            "--alias-thinking-loop-guard",
+            "alias-a=dampen_copy",
+            "--alias-thinking-loop-guard",
+            "alias-b=off",
+            "--lora-span-decode-skip=false",
+        ]);
+        assert_eq!(args.thinking_loop_guard, ThinkingLoopGuardMode::GreedyClose);
+        assert_eq!(
+            args.alias_thinking_loop_guard,
+            vec![
+                ("alias-a".to_owned(), ThinkingLoopGuardMode::DampenCopy),
+                ("alias-b".to_owned(), ThinkingLoopGuardMode::Off),
+            ]
+        );
+        assert!(!args.lora_span_decode_skip);
+
+        let Command::Orbit(orbit_args) = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--thinking-loop-guard",
+            "greedy_close",
+            "--alias-thinking-loop-guard",
+            "alias-a=dampen_copy",
+            "--alias-thinking-loop-guard",
+            "alias-b=off",
+            "--lora-span-decode-skip=false",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected orbit run");
+        };
+        let OrbitCommand::Run(orbit) = orbit_args.command else {
+            panic!("expected orbit run");
+        };
+        let forwarded = orbit.rank_zero_options();
+        assert_eq!(
+            forwarded,
+            vec![
+                "--thinking-loop-guard",
+                "greedy-close",
+                "--alias-thinking-loop-guard",
+                "alias-a=dampen-copy",
+                "--alias-thinking-loop-guard",
+                "alias-b=off",
+                "--lora-span-decode-skip=false",
+            ]
+        );
+        let mut reparsed_argv = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+        reparsed_argv.extend(forwarded);
+        let reparsed_refs: Vec<_> = reparsed_argv.iter().map(String::as_str).collect();
+        let reparsed = run(&reparsed_refs);
+        assert_eq!(reparsed.thinking_loop_guard, args.thinking_loop_guard);
+        assert_eq!(
+            reparsed.alias_thinking_loop_guard,
+            args.alias_thinking_loop_guard
+        );
+        assert_eq!(reparsed.lora_span_decode_skip, args.lora_span_decode_skip);
+        assert_eq!(orbit.run_args().thinking_loop_guard, args.thinking_loop_guard);
+        assert_eq!(
+            orbit.run_args().alias_thinking_loop_guard,
+            args.alias_thinking_loop_guard
+        );
+        assert!(!orbit.run_args().lora_span_decode_skip);
+
+        for bad in [
+            vec!["flare", "run", "model.safetensors", "--thinking-loop-guard", "bogus"],
+            vec!["flare", "run", "model.safetensors", "--alias-thinking-loop-guard", "missing"],
+            vec!["flare", "run", "model.safetensors", "--alias-thinking-loop-guard", "=close"],
+            vec!["flare", "run", "model.safetensors", "--alias-thinking-loop-guard", "a=bad"],
+            vec!["flare", "run", "model.safetensors", "--lora-span-decode-skip=maybe"],
+        ] {
+            assert!(Cli::try_parse_from(bad.clone()).is_err(), "expected err for {bad:?}");
+        }
     }
 
     #[test]

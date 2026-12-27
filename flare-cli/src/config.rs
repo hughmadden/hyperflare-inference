@@ -60,6 +60,12 @@ impl Configuration {
                 if run_matches.value_source("allow_origin") != Some(ValueSource::CommandLine) {
                     run.allow_origin = self.allowed_origins()?;
                 }
+                if run_matches.value_source("thinking_loop_guard") != Some(ValueSource::CommandLine)
+                {
+                    if let Some(mode) = self.thinking_loop_guard()? {
+                        run.thinking_loop_guard = mode;
+                    }
+                }
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
                 }
@@ -695,6 +701,8 @@ namespace = "publisher"
         assert_eq!(run.bind_address().to_string(), "[::1]:9001");
         assert_eq!(config.api_key(None).unwrap(), "configured-secret");
         assert_eq!(config.thinking_token_budget(), Some(1536));
+        assert_eq!(config.thinking_loop_guard().unwrap(), None);
+        assert_eq!(run.thinking_loop_guard, flare_helios::server::ThinkingLoopGuardMode::Off);
         assert_eq!(run.memory_limit, None);
         assert_eq!(run.server.config_memory_limit, Some(MemoryLimit::Reserve(2 << 30)));
         assert_eq!(run.max_concurrency.unwrap().get(), 4);
@@ -1707,5 +1715,33 @@ embedding_table_storage = "ram"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn thinking_loop_guard_loads_from_config_and_cli_overrides() {
+        use flare_helios::server::ThinkingLoopGuardMode;
+
+        let (cfg, run) = configured(
+            "[server]\nthinking_loop_guard = \"greedy_close\"\n",
+            &["flare", "run", "model"],
+            &["recipe"],
+        );
+        assert_eq!(
+            cfg.thinking_loop_guard().unwrap(),
+            Some(ThinkingLoopGuardMode::GreedyClose)
+        );
+        assert_eq!(run.thinking_loop_guard, ThinkingLoopGuardMode::GreedyClose);
+
+        // Explicit CLI --thinking-loop-guard off overrides config.toml.
+        let (_, run_cli) = configured(
+            "[server]\nthinking_loop_guard = \"greedy_close\"\n",
+            &["flare", "run", "model", "--thinking-loop-guard", "off"],
+            &["recipe"],
+        );
+        assert_eq!(run_cli.thinking_loop_guard, ThinkingLoopGuardMode::Off);
+
+        // Invalid [server].thinking_loop_guard fails config validation.
+        let bad = Configuration::parse("[server]\nthinking_loop_guard = \"bogus\"\n").unwrap();
+        assert!(bad.thinking_loop_guard().is_err());
     }
 }

@@ -151,6 +151,10 @@ pub struct Snapshot {
     pub completed: u64,
     /// Requests whose reasoning was closed by their hard token budget.
     pub reasoning_budget_cuts: u64,
+    /// Requests whose copy-drafting was disabled by the thinking repetition loop guard without forcing a reasoning close.
+    pub thinking_loop_guard_dampens: u64,
+    /// Requests whose reasoning was closed by the thinking repetition loop guard.
+    pub thinking_loop_guard_closes: u64,
     /// Requests failed by admission, execution, grammar, or output processing.
     pub failed: u64,
     /// Sum of maximum rank-local CUDA intervals of completed graphs, including readiness waits.
@@ -543,6 +547,8 @@ pub(super) struct Metrics {
     model_step_tokens: Histogram<21>,
     admission_rejections: [AtomicU64; AdmissionLimit::ALL.len()],
     pub reasoning_budget_cuts: AtomicU64,
+    pub thinking_loop_guard_dampens: AtomicU64,
+    pub thinking_loop_guard_closes: AtomicU64,
     pub cancelled: AtomicU64,
     pub failed: AtomicU64,
     replay_gpu_ns: AtomicU64,
@@ -865,6 +871,8 @@ impl Metrics {
             pending: self.pending.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
             reasoning_budget_cuts: self.reasoning_budget_cuts.load(Ordering::Relaxed),
+            thinking_loop_guard_dampens: self.thinking_loop_guard_dampens.load(Ordering::Relaxed),
+            thinking_loop_guard_closes: self.thinking_loop_guard_closes.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
             replay_gpu_ns: self.replay_gpu_ns.load(Ordering::Relaxed),
             replay_readiness_wait_ns: self.replay_readiness_wait_ns.load(Ordering::Relaxed),
@@ -1763,6 +1771,16 @@ impl Metrics {
                 "reasoning_budget_cuts_total",
                 "Requests whose reasoning was closed by their hard token budget.",
                 &self.reasoning_budget_cuts,
+            ),
+            (
+                "thinking_loop_guard_dampens_total",
+                "Requests whose copy-drafting was disabled by the thinking repetition loop guard without forcing a reasoning close.",
+                &self.thinking_loop_guard_dampens,
+            ),
+            (
+                "thinking_loop_guard_closes_total",
+                "Requests whose reasoning was closed by the thinking repetition loop guard.",
+                &self.thinking_loop_guard_closes,
             ),
             (
                 "requests_cancelled_total",

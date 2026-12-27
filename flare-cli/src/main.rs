@@ -802,6 +802,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     config["enable_grpc_continuations"] = enable_grpc_continuations.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
+    config["thinking_loop_guard"] = args.thinking_loop_guard.as_cli_str().into();
+    if !args.alias_thinking_loop_guard.is_empty() {
+        let map: std::collections::BTreeMap<&str, &str> = args
+            .alias_thinking_loop_guard
+            .iter()
+            .map(|(alias, mode)| (alias.as_str(), mode.as_cli_str()))
+            .collect();
+        config["alias_thinking_loop_guards"] = serde_json::json!(map);
+    }
+    config["lora_span_decode_skip"] = args.lora_span_decode_skip.into();
     if let Some(dir) = &args.video_dir {
         config["video_dir"] = dir.to_string_lossy().into_owned().into();
     }

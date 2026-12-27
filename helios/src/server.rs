@@ -16,9 +16,11 @@ mod images;
 mod inference;
 mod listener;
 mod latency;
+mod loop_guard;
 mod managed;
 pub use crate::qos::signed::VerifierConfig as QosVerifierConfig;
 pub use latency::FirstResponseSnapshot;
+pub use loop_guard::{ThinkingLoopGuardMode, parse_alias_thinking_loop_guard};
 mod metrics;
 mod models;
 mod observation;
@@ -203,6 +205,10 @@ pub struct ServerConfig {
     pub model_aliases: Vec<ModelAlias>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
+    /// Default thinking-channel repetition loop guard mode for conversational requests.
+    pub thinking_loop_guard: ThinkingLoopGuardMode,
+    /// Per-alias thinking-channel loop guard overrides (`alias_name -> mode`).
+    pub alias_thinking_loop_guards: std::collections::BTreeMap<String, ThinkingLoopGuardMode>,
     /// Setting that raises the per-request context, appended to context rejections.
     pub context_hint: String,
     /// Setting that raises request or page capacity, appended to capacity rejections.
@@ -234,6 +240,9 @@ pub struct ServerConfig {
     pub lora_dir: Option<std::path::PathBuf>,
     /// LoRA overlays pre-loaded before opening the HTTP listener (`--lora-overlay`).
     pub lora_overlays: Vec<StartupLoraOverlay>,
+    /// Skip global LoRA kernel dispatch on pure decode/speculative steps once all untrusted spans
+    /// have been prefilled (default `true`).
+    pub lora_span_decode_skip: bool,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -253,6 +262,8 @@ impl Default for ServerConfig {
             served_names: Vec::new(),
             model_aliases: Vec::new(),
             thinking_token_budget: None,
+            thinking_loop_guard: ThinkingLoopGuardMode::Off,
+            alias_thinking_loop_guards: std::collections::BTreeMap::new(),
             context_hint: String::new(),
             capacity_hint: String::new(),
             video_dir: None,
@@ -266,6 +277,7 @@ impl Default for ServerConfig {
             admin_bind: None,
             lora_dir: None,
             lora_overlays: Vec::new(),
+            lora_span_decode_skip: true,
         }
     }
 }
@@ -494,6 +506,8 @@ pub(crate) struct HttpState {
     pub(crate) continuations: Arc<continuations::ContinuationStore>,
     pub(crate) served_names: Vec<String>,
     thinking_token_budget: Option<u32>,
+    thinking_loop_guard: ThinkingLoopGuardMode,
+    alias_thinking_loop_guards: std::collections::BTreeMap<String, ThinkingLoopGuardMode>,
     context_hint: String,
     capacity_hint: String,
     response_model: String,
@@ -1202,6 +1216,7 @@ impl Server {
                     config.log_to_stderr,
                     graph_cost_cache,
                     config.qos_verifier.is_some(),
+                    config.lora_span_decode_skip,
                 )?
             });
             ServingRuntime::Text {
@@ -1419,6 +1434,8 @@ impl Server {
             continuations,
             served_names: config.served_names.clone(),
             thinking_token_budget: config.thinking_token_budget,
+            thinking_loop_guard: config.thinking_loop_guard,
+            alias_thinking_loop_guards: config.alias_thinking_loop_guards.clone(),
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
             response_model,
@@ -3292,6 +3309,8 @@ pub(crate) fn test_pure_diffusion_http_state(
         continuations: Arc::new(continuations::ContinuationStore::default()),
         served_names: Vec::new(),
         thinking_token_budget: None,
+        thinking_loop_guard: ThinkingLoopGuardMode::Off,
+        alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,

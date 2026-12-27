@@ -744,6 +744,18 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             budget,
         )?)));
     }
+    if let Some(guard) = body.get("thinking_loop_guard").filter(|v| !v.is_null()) {
+        if protocol == Protocol::Completions {
+            return Err("thinking_loop_guard is not supported by raw Completions".into());
+        }
+        let raw = guard
+            .as_str()
+            .ok_or("thinking_loop_guard must be a string")?;
+        options.thinking_loop_guard = Some(
+            raw.parse::<crate::server::ThinkingLoopGuardMode>()
+                .map_err(crate::Error::from)?,
+        );
+    }
     let limit = match protocol {
         Protocol::Responses => body.get("max_output_tokens"),
         Protocol::Chat => body
@@ -2416,6 +2428,109 @@ mod native_prompt_tests {
         )
         .unwrap();
         assert_eq!(decoded.request.options.thinking_budget, None);
+    }
+
+    #[test]
+    fn thinking_loop_guard_decodes_all_modes_and_rejects_invalid_or_completions() {
+        use crate::server::ThinkingLoopGuardMode;
+        for (raw, expected) in [
+            ("off", ThinkingLoopGuardMode::Off),
+            ("dampen-copy", ThinkingLoopGuardMode::DampenCopy),
+            ("dampen_copy", ThinkingLoopGuardMode::DampenCopy),
+            ("close", ThinkingLoopGuardMode::Close),
+            ("greedy-dampen-copy", ThinkingLoopGuardMode::GreedyDampenCopy),
+            ("greedy_dampen_copy", ThinkingLoopGuardMode::GreedyDampenCopy),
+            ("greedy-close", ThinkingLoopGuardMode::GreedyClose),
+            ("GREEDY_CLOSE", ThinkingLoopGuardMode::GreedyClose),
+        ] {
+            let decoded = decode(
+                Protocol::Chat,
+                json!({"messages":[{"role":"user","content":"hi"}],"thinking_loop_guard":raw}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                decoded.request.options.thinking_loop_guard,
+                Some(expected),
+                "raw={raw}"
+            );
+        }
+        // Null or omitted decodes to None (so server/alias default applies).
+        for body in [
+            json!({"messages":[{"role":"user","content":"hi"}]}),
+            json!({"messages":[{"role":"user","content":"hi"}],"thinking_loop_guard":null}),
+        ] {
+            assert_eq!(
+                decode(Protocol::Chat, body, false)
+                    .unwrap()
+                    .request
+                    .options
+                    .thinking_loop_guard,
+                None
+            );
+        }
+        // Messages and Responses also accept thinking_loop_guard.
+        assert_eq!(
+            decode(
+                Protocol::Messages,
+                json!({"max_tokens":32,"messages":[{"role":"user","content":"hi"}],"thinking_loop_guard":"close"}),
+                false,
+            )
+            .unwrap()
+            .request
+            .options
+            .thinking_loop_guard,
+            Some(ThinkingLoopGuardMode::Close)
+        );
+        assert_eq!(
+            decode(
+                Protocol::Responses,
+                json!({"input":"hi","thinking_loop_guard":"greedy-dampen-copy"}),
+                false,
+            )
+            .unwrap()
+            .request
+            .options
+            .thinking_loop_guard,
+            Some(ThinkingLoopGuardMode::GreedyDampenCopy)
+        );
+        // Invalid values and non-strings fail with descriptive errors.
+        for bad in [json!("invalid"), json!(true), json!(123), json!({})] {
+            assert!(
+                decode(
+                    Protocol::Chat,
+                    json!({"messages":[{"role":"user","content":"hi"}],"thinking_loop_guard":bad}),
+                    false,
+                )
+                .is_err(),
+                "expected error for {bad}"
+            );
+        }
+        // Raw Completions rejects non-null thinking_loop_guard, allows null.
+        let err = decode(
+            Protocol::Completions,
+            json!({"prompt":"hi","thinking_loop_guard":"close"}),
+            false,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.contains("thinking_loop_guard is not supported by raw Completions"),
+            "{err}"
+        );
+        assert_eq!(
+            decode(
+                Protocol::Completions,
+                json!({"prompt":"hi","thinking_loop_guard":null}),
+                false,
+            )
+            .unwrap()
+            .request
+            .options
+            .thinking_loop_guard,
+            None
+        );
     }
 
     #[test]
