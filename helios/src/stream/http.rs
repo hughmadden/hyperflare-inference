@@ -14,7 +14,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path, Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    http::{Method, StatusCode},
     middleware::Next,
     response::{
         IntoResponse, Response,
@@ -34,9 +34,10 @@ use crate::{
         engine::{EnqueueOutcome, StreamError, StreamState, sha256_hex},
         safety::{encode_untrusted_text, frontend_uses_dsml},
         types::{
-            CheckpointSaveRequest, CommitParityMode, DeliveredSeq, EvaluateRequest,
-            EvaluateResponse, ForkRequest, ResumeRequest, ResumeResponse, StreamConfig,
-            StreamInputRequest, StreamPhase, TelemetryEvent, TelemetryEventKind,
+            Channel, ChannelMarkerConfig, ChannelSampling, CheckpointSaveRequest, CommitParityMode,
+            DeliveredSeq, EvaluateRequest, EvaluateResponse, ForkRequest, ResumeRequest,
+            ResumeResponse, StreamConfig, StreamInputRequest, StreamPhase, TelemetryEvent,
+            TelemetryEventKind,
         },
     },
 };
@@ -56,6 +57,7 @@ pub(crate) fn control_router(state: Arc<HttpState>) -> Router<Arc<HttpState>> {
         )
         .route("/v1/streams/{id}", get(get_stream).delete(delete_stream))
         .route("/v1/streams/{id}/inputs", post(post_input))
+        .route("/v1/streams/{id}/sampling", post(update_sampling))
         .route("/v1/streams/{id}/fork", post(fork_stream))
         .route("/v1/streams/{id}/snapshots", post(create_snapshot))
         .route(
@@ -110,7 +112,11 @@ pub(crate) async fn only_exact_managed_streams(request: Request, next: Next) -> 
         (&Method::DELETE, [_]) => query.is_none(),
         (
             &Method::POST,
-            [_, "inputs" | "resume" | "fork" | "snapshots" | "evaluate" | "checkpoints"],
+            [
+                _,
+                "inputs" | "resume" | "fork" | "snapshots" | "evaluate" | "checkpoints"
+                | "sampling",
+            ],
         ) => query.is_none(),
         (&Method::POST, [_, "snapshots", _, "restore"]) => query.is_none(),
         (&Method::GET, [_, "telemetry"]) => match query {
@@ -158,11 +164,6 @@ fn stream_error_response(err: StreamError) -> Response {
 
 fn owner_key(owner: &CallerOwner) -> String {
     format!("{owner:?}")
-}
-
-fn caller_owner_id(state: &HttpState, headers: &HeaderMap) -> String {
-    let owner = CallerOwner::from_headers(headers, state.owner_header.as_ref());
-    owner_key(&owner)
 }
 
 /// Fingerprint model ID, tokenizer vocab size, frontend tool/reasoning contract,
@@ -438,8 +439,13 @@ async fn create_stream(State(state): State<Arc<HttpState>>, request: Request) ->
     }
 }
 
-async fn list_streams(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+async fn list_streams(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let owner_id = owner_key(&owner);
     let streams = state.streams.list_streams(&owner_id);
     Json(json!({"streams": streams})).into_response()
 }
@@ -454,15 +460,20 @@ fn parse_include_transcript(query: Option<&str>) -> std::result::Result<bool, &'
 
 async fn get_stream(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    uri: Uri,
+    request: Request,
 ) -> Response {
-    let include_transcript = match parse_include_transcript(uri.query()) {
+    let query_str = request.uri().query().map(str::to_owned);
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let include_transcript = match parse_include_transcript(query_str.as_deref()) {
         Ok(v) => v,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
     };
-    let owner_id = caller_owner_id(&state, &headers);
+    let owner_id = owner_key(&owner);
     match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(handle) => {
             let summary = handle
@@ -477,10 +488,15 @@ async fn get_stream(
 
 async fn delete_stream(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let owner_id = owner_key(&owner);
     match state.streams.delete_stream(&id, &owner_id) {
         Ok(()) => Json(json!({"deleted": id})).into_response(),
         Err(err) => stream_error_response(err),
@@ -489,11 +505,19 @@ async fn delete_stream(
 
 async fn post_input(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<StreamInputRequest>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (raw, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let req: StreamInputRequest = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let owner_id = owner_key(&owner);
     let handle = match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(h) => h,
         Err(err) => return stream_error_response(err),
@@ -530,6 +554,143 @@ async fn post_input(
         .into_response(),
         Err(err) => stream_error_response(err),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct SamplingUpdateRequest {
+    channel: Option<u8>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<i32>,
+    seed: Option<u64>,
+    max_tokens: Option<u32>,
+}
+
+fn merge_channel_sampling(
+    base: Option<&ChannelSampling>,
+    req: &SamplingUpdateRequest,
+) -> ChannelSampling {
+    let mut merged = base.cloned().unwrap_or(ChannelSampling {
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        seed: None,
+        max_tokens: None,
+    });
+    if let Some(t) = req.temperature {
+        merged.temperature = Some(t);
+    }
+    if let Some(p) = req.top_p {
+        merged.top_p = Some(p);
+    }
+    if let Some(k) = req.top_k {
+        merged.top_k = Some(k);
+    }
+    if let Some(s) = req.seed {
+        merged.seed = Some(s);
+    }
+    if let Some(m) = req.max_tokens {
+        merged.max_tokens = Some(m);
+    }
+    merged
+}
+
+async fn update_sampling(
+    State(state): State<Arc<HttpState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (raw, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let req: SamplingUpdateRequest = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if let Some(ch) = req.channel
+        && ch > 3
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("channel must be in 0..=3, got {ch}"),
+        );
+    }
+    if let Some(t) = req.temperature
+        && (!t.is_finite() || t < 0.0)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("temperature must be finite and >= 0, got {t}"),
+        );
+    }
+    if let Some(p) = req.top_p
+        && (!p.is_finite() || p <= 0.0 || p > 1.0)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("top_p must be finite and in (0, 1], got {p}"),
+        );
+    }
+    if let Some(k) = req.top_k
+        && k < 0
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("top_k must be >= 0, got {k}"),
+        );
+    }
+    let owner_id = owner_key(&owner);
+    let handle = match state.streams.get_stream_handle(&id, &owner_id) {
+        Ok(h) => h,
+        Err(err) => return stream_error_response(err),
+    };
+    let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+    let updated = if let Some(ch) = req.channel {
+        let target = Channel(ch);
+        if let Some(entry) = st.config.channels.iter_mut().find(|c| c.channel == target) {
+            let merged = merge_channel_sampling(entry.sampling.as_ref(), &req);
+            entry.sampling = Some(merged.clone());
+            merged
+        } else {
+            let merged = merge_channel_sampling(None, &req);
+            st.config.channels.push(ChannelMarkerConfig {
+                channel: target,
+                open_marker: String::new(),
+                close_marker: String::new(),
+                sampling: Some(merged.clone()),
+            });
+            merged
+        }
+    } else {
+        let mut ch0_updated = None;
+        for entry in &mut st.config.channels {
+            let merged = merge_channel_sampling(entry.sampling.as_ref(), &req);
+            entry.sampling = Some(merged.clone());
+            if entry.channel == Channel(0) {
+                ch0_updated = Some(merged);
+            }
+        }
+        if let Some(merged) = ch0_updated {
+            merged
+        } else {
+            let merged = merge_channel_sampling(None, &req);
+            st.config.channels.push(ChannelMarkerConfig {
+                channel: Channel(0),
+                open_marker: String::new(),
+                close_marker: String::new(),
+                sampling: Some(merged.clone()),
+            });
+            merged
+        }
+    };
+    Json(json!({
+        "stream_id": id,
+        "channel": req.channel,
+        "sampling": updated,
+    }))
+    .into_response()
 }
 
 async fn resume_stream(
@@ -847,11 +1008,19 @@ async fn resume_stream(
 
 async fn fork_stream(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<ForkRequest>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (raw, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let req: ForkRequest = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let owner_id = owner_key(&owner);
     match state.streams.fork_stream(&id, &owner_id, req) {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
         Err(err) => stream_error_response(err),
@@ -865,11 +1034,19 @@ struct SnapshotCreateBody {
 
 async fn create_snapshot(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<SnapshotCreateBody>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (raw, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let body: SnapshotCreateBody = match serde_json::from_slice(&raw) {
+        Ok(b) => b,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let owner_id = owner_key(&owner);
     let handle = match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(h) => h,
         Err(err) => return stream_error_response(err),
@@ -886,10 +1063,15 @@ async fn create_snapshot(
 
 async fn restore_snapshot(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path((id, snap_id)): Path<(String, String)>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let owner_id = owner_key(&owner);
     let handle = match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(h) => h,
         Err(err) => return stream_error_response(err),
@@ -1124,15 +1306,20 @@ fn parse_generation_query(query: Option<&str>) -> std::result::Result<Option<u64
 
 async fn stream_telemetry(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    uri: Uri,
+    request: Request,
 ) -> Response {
-    let requested_generation = match parse_generation_query(uri.query()) {
+    let query_str = request.uri().query().map(str::to_owned);
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let requested_generation = match parse_generation_query(query_str.as_deref()) {
         Ok(g) => g,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
     };
-    let owner_id = caller_owner_id(&state, &headers);
+    let owner_id = owner_key(&owner);
     let handle = match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(h) => h,
         Err(err) => return stream_error_response(err),
@@ -1196,11 +1383,19 @@ async fn stream_telemetry(
 
 async fn save_checkpoint(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<CheckpointSaveRequest>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (raw, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let req: CheckpointSaveRequest = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let owner_id = owner_key(&owner);
     let model_id = state.runtime.config().model_id.clone();
     let template_sha = real_template_sha256(&state);
 
@@ -1285,18 +1480,28 @@ async fn save_checkpoint(
     (StatusCode::CREATED, Json(record)).into_response()
 }
 
-async fn list_checkpoints(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+async fn list_checkpoints(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let owner_id = owner_key(&owner);
     let checkpoints = state.streams.list_checkpoints(&owner_id);
     Json(json!({"checkpoints": checkpoints})).into_response()
 }
 
 async fn get_checkpoint(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(checkpoint_id): Path<String>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let owner_id = owner_key(&owner);
     let expected_model = state.runtime.config().model_id.as_str();
     let expected_tpl = real_template_sha256(&state);
     match state.streams.get_checkpoint_with_template(
@@ -1312,10 +1517,15 @@ async fn get_checkpoint(
 
 async fn delete_checkpoint(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(checkpoint_id): Path<String>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (_, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let owner_id = owner_key(&owner);
     let Some(pin_id) = state.streams.checkpoint_pin_id(&owner_id, &checkpoint_id) else {
         return error_response(
             StatusCode::NOT_FOUND,

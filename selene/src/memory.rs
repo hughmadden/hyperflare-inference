@@ -2183,15 +2183,7 @@ impl Core {
         for key in queued.by_ref() {
             if !self.index[&key].row
                 || self.index[&key].location.capture_role != crate::CaptureRole::Endpoint
-            {
-                continue;
-            }
-            if self.index[&key].pinned() {
-                // Keep pinned parents queued so they become reclaimable once unpinned.
-                self.thinning.insert(key);
-                continue;
-            }
-            if !self.index.row_redundant(&key, false)
+                || !self.index.row_redundant(&key, false)
                 || self.index[&key].ready_children() != 1
             {
                 continue;

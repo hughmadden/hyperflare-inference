@@ -1366,7 +1366,7 @@ async fn qos_signed_chat_completions_nonstreaming_streaming_aliases_and_backend_
         model_ids.contains(&"DeepSeek-V4.1-Flash-1214-Uncensored"),
         "{model_ids:?}"
     );
-    // Exact /v1/streams routes are allowlisted behind configured backend auth.
+    // Exact /v1/streams control routes require backend auth (401) AND signed Ed25519 QoS proof (403).
     assert_eq!(
         send_http(fixture.addr, "GET", "/v1/streams", &[], None)
             .await
@@ -1383,7 +1383,7 @@ async fn qos_signed_chat_completions_nonstreaming_streaming_aliases_and_backend_
         )
         .await
         .status,
-        200
+        403
     );
     // Stream generation routes MUST enforce signed Ed25519 QoS admission (no bypass).
     for gen_path in ["/v1/streams/s1/resume", "/v1/streams/s1/evaluate"] {
@@ -4253,6 +4253,62 @@ async fn stream_resume_clears_feeding_before_response_and_allows_back_to_back_re
     assert_eq!(r2_json["unfed"]["held_tools"], 0, "{r2_json}");
     assert_eq!(r2_json["unfed"]["parked_images"], 0, "{r2_json}");
     assert_eq!(r2_json["unfed"]["prefill_fences"], 0, "{r2_json}");
+
+    fixture.serving.abort();
+}
+
+#[tokio::test]
+async fn qos_managed_stream_control_routes_require_signed_proof() {
+    let signer = TestSigner::new();
+    let verifier = signer.verifier_config(&[("deepseek-v4.1-flash", "flash")], 1);
+    let managed = ManagedQos {
+        gate: Arc::new(Gate::new(&verifier).unwrap()),
+        vip_slots: 1,
+        allowed_targets: Arc::new(verifier.targets().keys().cloned().collect()),
+        uploads: UploadLimiter::new(1024 * 1024),
+        before_blocking_verify: None,
+    };
+    let fixture = spawn_fixture(FixtureOptions {
+        aliases: false,
+        api_key: None,
+        managed: Some(managed),
+        max_body_bytes: 1024 * 1024,
+        wake_on_request: false,
+        sleep_controller: None,
+    })
+    .await;
+
+    for (method, path, body) in [
+        ("GET", "/v1/streams", None),
+        (
+            "POST",
+            "/v1/streams/s1/inputs",
+            Some(&br#"{"role":"user","text":"hi","delivery":"now"}"#[..]),
+        ),
+        (
+            "POST",
+            "/v1/streams/s1/sampling",
+            Some(&br#"{"channel":0,"temperature":0.5}"#[..]),
+        ),
+        (
+            "POST",
+            "/v1/streams/s1/checkpoints",
+            Some(&br#"{"checkpoint_id":"cp1"}"#[..]),
+        ),
+    ] {
+        let headers = if body.is_some() {
+            &[("Content-Type", "application/json")][..]
+        } else {
+            &[][..]
+        };
+        let resp = send_http(fixture.addr, method, path, headers, body).await;
+        let text = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 403, "{method} {path} -> {} {text}", resp.status);
+        assert!(
+            text.contains("missing X-Inference-QoS header"),
+            "{method} {path} -> {text}"
+        );
+    }
 
     fixture.serving.abort();
 }

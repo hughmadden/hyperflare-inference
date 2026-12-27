@@ -358,11 +358,9 @@ impl<L> Index<L> {
     }
 
     /// Whether a row is redundant in this tier; disk counts only committed children.
-    /// Pinned nodes are never redundant and must retain their rows.
     pub fn row_redundant(&self, key: &PrefixKey, ready_only: bool) -> bool {
         self.node(key).is_some_and(|node| {
-            !node.pinned()
-                && node.parent.is_some()
+            node.parent.is_some()
                 && if ready_only {
                     node.ready_children == 1
                 } else {
@@ -1306,8 +1304,10 @@ mod tests {
         assert!(index.row_redundant(&parent, false));
 
         index.pin(&parent).unwrap();
-        assert!(!index.row_redundant(&parent, true));
-        assert!(!index.row_redundant(&parent, false));
+        // Structural redundancy stays true while pinned so CompositeStore moves pinned parents
+        // into `pinned_for_thinning`; eviction/compaction guards still protect the pinned row.
+        assert!(index.row_redundant(&parent, true));
+        assert!(index.row_redundant(&parent, false));
         // Even with eviction eligible on every other predicate, a pinned parent cannot be compacted.
         assert_eq!(
             index.candidate(true, |n| n.key == parent),

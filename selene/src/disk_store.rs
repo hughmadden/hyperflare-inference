@@ -11706,9 +11706,9 @@ mod tests {
             .pin_named_checkpoint("anchor-1", headers[1].key, Some("{\"tag\":\"v1\"}".into()))
             .unwrap();
         assert!(matches!(status, crate::NamedPinStatus::Pinned(_)));
-        assert!(!store.index.row_redundant(&headers[1].key, true));
         assert!(store.index[&headers[0].key].pinned());
         assert!(store.index[&headers[1].key].pinned());
+        assert!(store.index[&headers[1].key].row);
 
         // Missing record file fails closed without inserting or mutating pins.
         let rec2_path = store.index[&headers[2].key].location.path.clone();
@@ -11755,14 +11755,19 @@ mod tests {
         assert_eq!(reopened.list_named_checkpoints().len(), 1);
         assert!(reopened.index[&headers[0].key].pinned());
         assert!(reopened.index[&headers[1].key].pinned());
-        assert!(!reopened.index.row_redundant(&headers[1].key, true));
+        assert!(reopened.index[&headers[1].key].row);
 
         assert!(reopened.unpin_named_checkpoint("anchor-1").unwrap());
         assert!(reopened.list_named_checkpoints().is_empty());
         assert!(!reopened.index[&headers[0].key].pinned());
         assert!(!reopened.index[&headers[1].key].pinned());
-        assert!(reopened.index.row_redundant(&headers[1].key, true));
         assert!(!crate::named_pins::pin_manifest_path(&dir, "anchor-1").exists());
+        // Unpinning must re-enable row thinning under disk pressure.
+        reopened.thinning.insert(headers[1].key);
+        let used_after = reopened.used();
+        reopened.set_limit(used_after.saturating_sub(ROW_RECORD));
+        reopened.thin_rows_for(used_after);
+        assert!(!reopened.index[&headers[1].key].row);
 
         let _ = fs::remove_dir_all(dir);
     }
