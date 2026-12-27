@@ -4005,7 +4005,7 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         continuations,
         served_names: Vec::new(),
         thinking_token_budget: None,
-        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
+        thinking_loop_guard: crate::server::ThinkingLoopGuardMode::GreedyClose,
         alias_thinking_loop_guards: std::collections::BTreeMap::new(),
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -4038,9 +4038,11 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
 
     let captured_digests = Arc::new(Mutex::new(Vec::<crate::cache::OverlayDigest>::new()));
     let captured_active_during_work = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let captured_loop_guards = Arc::new(Mutex::new(Vec::<crate::server::ThinkingLoopGuardMode>::new()));
     let worker_stop = Arc::new(AtomicBool::new(false));
     let digests_clone = captured_digests.clone();
     let active_clone = captured_active_during_work.clone();
+    let loop_guards_clone = captured_loop_guards.clone();
     let overlays_worker = overlays.clone();
     let stop_clone = worker_stop.clone();
     let ok_tokens = frontend.encode("OK", false).unwrap();
@@ -4073,6 +4075,10 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
                             stop_sequence: None,
                         });
                     } else {
+                        loop_guards_clone
+                            .lock()
+                            .unwrap()
+                            .push(incoming.prompt.thinking_loop_guard);
                         if let Some(ft) = incoming.first_token.take() {
                             let _ = ft.send(Ok(prompt_len as u64));
                         }
@@ -4275,6 +4281,10 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
     assert!(digests[0].lora_slot_digest.is_some());
     assert_eq!(digests[0], digests[1]);
     assert_eq!(*captured_active_during_work.lock().unwrap(), vec![1, 1]);
+    assert_eq!(
+        *captured_loop_guards.lock().unwrap(),
+        vec![crate::server::ThinkingLoopGuardMode::GreedyClose]
+    );
     assert_eq!(overlays.status_loras_json()["loras"][0]["active_requests"], 0);
 
     drop(tx);

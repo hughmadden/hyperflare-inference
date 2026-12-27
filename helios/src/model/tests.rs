@@ -5075,6 +5075,7 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             reasoning_cut: None,
             thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
             thinking_loop_close: Vec::new(),
+            thinking_loop_output: None,
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,

@@ -4109,6 +4109,7 @@ pub(crate) mod tests {
             reasoning_cut: None,
             thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
             thinking_loop_close: Vec::new(),
+            thinking_loop_output: None,
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,

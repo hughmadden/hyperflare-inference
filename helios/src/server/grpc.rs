@@ -2132,6 +2132,7 @@ async fn run_session_turn(
             core_parameters: core_parameters.clone(),
             output_limit: start.max_output_tokens.map(u64::from),
             thinking_budget,
+            thinking_loop_guard: Some(state.thinking_loop_guard),
             constraint,
             cache_salt: cache_salt.clone(),
             template,

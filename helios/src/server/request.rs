@@ -799,9 +799,14 @@ fn prepare_inference_inner(
     let thinking_loop_guard = opts
         .thinking_loop_guard
         .unwrap_or(super::ThinkingLoopGuardMode::Off);
-    let thinking_loop_close = if thinking_loop_guard.is_close()
-        && (!thinking_loop_guard.greedy_only() || sampling.temperature == 0.0)
-    {
+    let thinking_loop_guard_active = thinking_loop_guard.is_enabled()
+        && (!thinking_loop_guard.greedy_only() || sampling.temperature == 0.0);
+    let thinking_loop_output = if thinking_loop_guard_active && reasoning_cut.is_none() {
+        output.clone()
+    } else {
+        None
+    };
+    let thinking_loop_close = if thinking_loop_guard.is_close() && thinking_loop_guard_active {
         if let Some(output) = output.as_ref() {
             let skip = output.content.start == crate::output::tagged::OutputStart::Content
                 && (config.contract.frontend.reasoning.is_none() || prompt_closed_reasoning);
@@ -961,6 +966,7 @@ fn prepare_inference_inner(
             reasoning_cut,
             thinking_loop_guard,
             thinking_loop_close,
+            thinking_loop_output,
             stop_sequences,
             stop_strings,
             grammar,
@@ -2737,6 +2743,7 @@ mod tests {
                 reasoning_cut: None,
                 thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
                 thinking_loop_close: Vec::new(),
+                thinking_loop_output: None,
                 stop_sequences: Vec::new(),
                 stop_strings: Vec::new(),
                 grammar: None,

@@ -256,7 +256,11 @@ pub(super) fn flush_stops_billable(
 pub(super) struct AcceptanceRefs<'a, 'b> {
     pub(super) tml_guard: Option<&'b mut TmlFrameGuard>,
     pub(super) grammar: Option<&'b mut RequestGrammar>,
-    pub(super) reasoning: Option<&'b mut Decoder<'a, OutputPipeline>>,
+    pub(super) reasoning: &'b mut Option<Decoder<'a, OutputPipeline>>,
+    /// When `true`, `reasoning` was instantiated solely for `thinking_loop_guard` (not a hard
+    /// `thinking_token_budget`), so a `Decoder::push` error disarms the guard decoder instead of
+    /// failing the request.
+    pub(super) reasoning_is_guard_only: bool,
     pub(super) stops: &'b mut TokenStops,
     pub(super) text_stops: Option<&'b mut TextStops<'a>>,
     pub(super) held_logprobs: Option<&'b mut VecDeque<Option<TokenLogprobs>>>,
@@ -327,7 +331,8 @@ pub(super) fn evaluate_generated_token(
     let AcceptanceRefs {
         mut tml_guard,
         mut grammar,
-        mut reasoning,
+        reasoning,
+        reasoning_is_guard_only,
         stops,
         mut text_stops,
         mut held_logprobs,
@@ -354,13 +359,17 @@ pub(super) fn evaluate_generated_token(
                     if let Some(guard) = tml_guard.as_mut() {
                         guard.advance_injected(injected);
                     }
-                    if let Some(reasoning) = reasoning.as_mut()
-                        && let Err(error) = reasoning.push(injected)
+                    if let Some(dec) = reasoning.as_mut()
+                        && let Err(error) = dec.push(injected)
                     {
-                        return TokenAcceptance::Failed {
-                            error,
-                            observed: Some(injected),
-                        };
+                        if reasoning_is_guard_only {
+                            *reasoning = None;
+                        } else {
+                            return TokenAcceptance::Failed {
+                                error,
+                                observed: Some(injected),
+                            };
+                        }
                     }
                     // Forced control tokens are never billed, though pushing them
                     // into stops may release previously held billable tokens.
@@ -465,13 +474,17 @@ pub(super) fn evaluate_generated_token(
         }
     }
 
-    if let Some(reasoning) = reasoning.as_mut()
-        && let Err(error) = reasoning.push(ctx.token)
+    if let Some(dec) = reasoning.as_mut()
+        && let Err(error) = dec.push(ctx.token)
     {
-        return TokenAcceptance::Failed {
-            error,
-            observed: Some(ctx.token),
-        };
+        if reasoning_is_guard_only {
+            *reasoning = None;
+        } else {
+            return TokenAcceptance::Failed {
+                error,
+                observed: Some(ctx.token),
+            };
+        }
     }
 
     let mut grammar_mask_updated = false;
@@ -988,7 +1001,8 @@ impl RetiringQos<'_> {
                 let refs = AcceptanceRefs {
                     tml_guard: acceptor.tml_guard.as_mut(),
                     grammar: acceptor.grammar.as_mut(),
-                    reasoning: acceptor.reasoning.as_mut(),
+                    reasoning: &mut acceptor.reasoning,
+                    reasoning_is_guard_only: false,
                     stops: &mut acceptor.stops,
                     text_stops: acceptor.text_stops.as_mut(),
                     held_logprobs: None,

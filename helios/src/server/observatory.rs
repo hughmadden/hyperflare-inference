@@ -1343,6 +1343,7 @@ fn build_observatory_prompt(
         reasoning_cut: None,
         thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
         thinking_loop_close: Vec::new(),
+        thinking_loop_output: None,
         stop_sequences,
         stop_strings: Vec::new(),
         grammar: None,

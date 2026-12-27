@@ -237,6 +237,7 @@ impl Fixture {
             reasoning_cut: None,
             thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
             thinking_loop_close: Vec::new(),
+            thinking_loop_output: None,
             stop_sequences: vec![],
             stop_strings: vec![],
             logprobs: false,
@@ -8560,6 +8561,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         reasoning_cut: None,
         thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
         thinking_loop_close: Vec::new(),
+        thinking_loop_output: None,
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -22897,6 +22899,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         reasoning_cut: None,
         thinking_loop_guard: crate::server::ThinkingLoopGuardMode::Off,
         thinking_loop_close: Vec::new(),
+        thinking_loop_output: None,
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -26857,9 +26860,10 @@ fn lora_span_decode_skip_gates_pure_decode_past_max_span_end() {
     assert!(worker.step_needs_lora(&synth_spec));
 }
 
-/// `W5-NIT-02 (2)`: Verify rank-0 `Error::Admission` rollback during sleep after `sleep_peers`
-/// and `wake_peers` resets `untrusted_slot_active`, `untrusted_global_active`, and
-/// `lora_global_active_gpu`.
+/// `W6-P2-01` / `W5-NIT-02 (2)`: Verify rank-0 `Error::Admission` rollback during sleep after
+/// `sleep_peers` and `wake_peers` keeps `untrusted_slot_active` / `untrusted_global_active` intact
+/// (since rank 0 never slept), marks active slots dirty so `prepare_ready_untrusted_uploads` emits
+/// zeroing uploads for slot + `obs_untrusted_active`, and resets `lora_global_active_gpu` to `None`.
 #[test]
 fn sleep_rollback_resets_untrusted_and_lora_global_active_caches() {
     use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
@@ -26971,7 +26975,14 @@ fn sleep_rollback_resets_untrusted_and_lora_global_active_caches() {
         Arc::new(Mutex::new(SleepStatus::default())),
         4,
     );
-    worker.untrusted_slot_active.fill(true);
+    worker.untrusted_span_geometry = Some(super::super::overlays::UntrustedSpanGeometry {
+        request_capacity: 4,
+        max_spans: 8,
+        total_vram_bytes: 4 * 8 * 8,
+    });
+    worker.untrusted_slot_active[0] = true;
+    worker.untrusted_slot_dirty.fill(false);
+    worker.any_untrusted_dirty = false;
     worker.untrusted_global_active = true;
     worker.lora_global_active_gpu = Some(true);
 
@@ -26985,9 +26996,527 @@ fn sleep_rollback_resets_untrusted_and_lora_global_active_caches() {
     assert!(matches!(err, Error::Admission(_)), "unexpected error: {err}");
     assert!(executor.woke_peers, "peers must be woken on rollback");
     assert!(
-        worker.untrusted_slot_active.iter().all(|&active| !active),
-        "untrusted_slot_active must reset to false on rollback"
+        worker.untrusted_slot_active[0],
+        "rank-0 untrusted_slot_active must stay true on rollback so stale GPU spans get zeroed"
     );
-    assert!(!worker.untrusted_global_active);
+    assert!(worker.untrusted_global_active);
+    assert!(worker.untrusted_slot_dirty[0]);
+    assert!(worker.any_untrusted_dirty);
     assert_eq!(worker.lora_global_active_gpu, None);
+
+    let (uploads, transitions, next_global, deferred) = worker.prepare_ready_untrusted_uploads();
+    assert!(!deferred);
+    assert_eq!(transitions, vec![(0, false)]);
+    assert_eq!(next_global, Some(false));
+    assert!(uploads.iter().any(|u| {
+        u.buffer == "obs_untrusted_span_counts"
+            && u.offset == 0
+            && u.bytes == 0i32.to_le_bytes()
+    }));
+    assert!(uploads
+        .iter()
+        .any(|u| u.buffer == "obs_untrusted_spans" && u.offset == 0));
+    assert!(uploads.iter().any(|u| {
+        u.buffer == "obs_untrusted_active" && u.offset == 0 && u.bytes == 0i32.to_le_bytes()
+    }));
+}
+
+/// `W6-P1-01` & `W6-NIT-01`: Verify `thinking_loop_guard` tracks protocol-accurate
+/// `Decoder<OutputPipeline>::reasoning_open()` across:
+/// (a) implicit DSML tool-call close (no `</think>`) — repeated tokens inside tool JSON do not fire;
+/// (b) literal `<think>` emitted in assistant content after `</think>` does not re-arm the guard;
+/// (c) unclosed `<think>` inside user prompt when `reasoning_start == Some(false)` does not arm;
+/// (d) multi-token-open `ChannelThought` (`think_delimiters.0 == None`) detects loops accurately;
+/// (e) `trim_incomplete_utf8_tail` trims trailing partial UTF-8 bytes before injecting `</think>`.
+#[test]
+fn thinking_loop_guard_uses_protocol_decoder_reasoning_open_across_dsml_content_user_and_multitoken() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
+    use crate::server::protocol::Protocol;
+    use serde_json::json;
+
+    let prepared_with_delimiters = |fixture: &Fixture, body: serde_json::Value| {
+        let decoded = crate::server::protocol::decode(Protocol::Chat, body, false).unwrap();
+        let delimiters = crate::model::reasoning_delimiter_tokens(
+            &fixture.frontend,
+            &fixture.config.contract.frontend,
+        )
+        .unwrap();
+        let compiler = crate::grammar::GrammarCompiler::new(
+            fixture.frontend.tokenizer(),
+            fixture.config.contract.vocabulary,
+            &fixture.config.eos_token_ids,
+            &delimiters,
+        )
+        .unwrap();
+        let prepared = crate::server::request::prepare_inference(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        let prompt_tokens = prepared.prompt.tokens.len();
+        let (mut incoming, mut generation) = fixture.incoming(vec![], 0);
+        incoming.prompt = prepared.prompt;
+        let (events_tx, events_rx) = async_mpsc::channel(512);
+        incoming.events = events_tx;
+        generation.events = events_rx;
+        (incoming, generation, prompt_tokens)
+    };
+
+    // (a) Implicit DSML tool-call close (<think>...<｜DSML｜tool_calls>...) sets
+    //     Decoder::reasoning_open() == false so >=128 repeated tokens in tool args do NOT trigger.
+    {
+        let mut fixture = Fixture::with_template(
+            b"a{% mark %}assistant<think>",
+            &["<eos>", "<think>", "</think>", "｜DSML｜"],
+            &["<", "tool_calls>"],
+        );
+        fixture.config.sampling_ranges.temperature =
+            Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+        fixture.config.prepared_sequence_tokens = 1024;
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.contract.frontend.assistant_marker = "assistant".into();
+        fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let tok_lt = fixture.frontend.tokenizer().token_to_id("<").unwrap();
+        let tok_dsml = fixture.frontend.tokenizer().token_to_id("｜DSML｜").unwrap();
+        let tok_tool_calls = fixture
+            .frontend
+            .tokenizer()
+            .token_to_id("tool_calls>")
+            .unwrap();
+        let close_tok = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}
+                }
+            }],
+            "max_tokens": 200,
+            "temperature": 0.0,
+            "thinking_loop_guard": "close",
+            "add_generation_prompt": true,
+        });
+        let (incoming, mut generation, _) = prepared_with_delimiters(&fixture, body);
+        assert!(incoming.prompt.thinking_loop_output.is_some());
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(worker.active.iter().flatten().next().unwrap().reasoning_is_guard_only);
+
+        let mut samples = vec![tok_b, tok_lt, tok_dsml, tok_tool_calls];
+        samples.extend(std::iter::repeat_n(tok_b, 196));
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &samples);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert_eq!(tokens.len(), 200);
+        assert!(!tokens.contains(&close_tok));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_dampens, 0);
+    }
+
+    // (b1) Literal quoted `<think>` plain text emitted AFTER `</think>` in assistant content
+    //      (TaggedOutput) must NOT re-arm the guard.
+    {
+        let mut fixture = Fixture::with_template(
+            b"a{% mark %}assistant<think>",
+            &["<eos>", "<think>", "</think>"],
+            &["<", "think", ">"],
+        );
+        fixture.config.sampling_ranges.temperature =
+            Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+        fixture.config.prepared_sequence_tokens = 1024;
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.contract.frontend.assistant_marker = "assistant".into();
+        fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let tok_lt = fixture.frontend.tokenizer().token_to_id("<").unwrap();
+        let tok_think_word = fixture.frontend.tokenizer().token_to_id("think").unwrap();
+        let tok_gt = fixture.frontend.tokenizer().token_to_id(">").unwrap();
+        let tok_close = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 160,
+            "temperature": 0.0,
+            "thinking_loop_guard": "close",
+            "add_generation_prompt": true,
+        });
+        let (incoming, mut generation, _) = prepared_with_delimiters(&fixture, body);
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+        let mut samples = vec![tok_b, tok_close, tok_lt, tok_think_word, tok_gt];
+        samples.extend(std::iter::repeat_n(tok_b, 155));
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &samples);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert_eq!(tokens.len(), 160);
+        assert_eq!(tokens.iter().filter(|&&t| t == tok_close).count(), 1);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_dampens, 0);
+    }
+
+    // (b2) Even the special `<think>` control token emitted AFTER `</think>` in DeepSeek DSML
+    //      content must NOT re-arm the guard (`Dsml::reasoning_open` never re-opens after close).
+    {
+        let mut fixture = Fixture::with_template(
+            b"a{% mark %}assistant<think>",
+            &["<eos>", "<think>", "</think>", "｜DSML｜"],
+            &[],
+        );
+        fixture.config.sampling_ranges.temperature =
+            Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+        fixture.config.prepared_sequence_tokens = 1024;
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.contract.frontend.assistant_marker = "assistant".into();
+        fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let tok_open = fixture.frontend.tokenizer().token_to_id("<think>").unwrap();
+        let tok_close = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 160,
+            "temperature": 0.0,
+            "thinking_loop_guard": "close",
+            "add_generation_prompt": true,
+        });
+        let (incoming, mut generation, _) = prepared_with_delimiters(&fixture, body);
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+        let mut samples = vec![tok_b, tok_close, tok_open];
+        samples.extend(std::iter::repeat_n(tok_b, 157));
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &samples);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert_eq!(tokens.len(), 160);
+        assert_eq!(tokens.iter().filter(|&&t| t == tok_close).count(), 1);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_dampens, 0);
+    }
+
+    // (c) Unclosed `<think>` inside earlier prompt / user turn when `reasoning_start == Some(false)`
+    //     must NOT arm the guard (tested both via prepared `OutputConfig` and via synthetic fallback).
+    {
+        let mut fixture = Fixture::with_template(
+            b"a<think>{{ messages[0].content }}{% mark %}assistant",
+            &["<eos>", "<think>", "</think>"],
+            &[],
+        );
+        fixture.config.sampling_ranges.temperature =
+            Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+        fixture.config.prepared_sequence_tokens = 1024;
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.contract.frontend.assistant_marker = "assistant".into();
+        fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let tok_open = fixture.frontend.tokenizer().token_to_id("<think>").unwrap();
+        let tok_close = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "b"}],
+            "max_tokens": 160,
+            "temperature": 0.0,
+            "thinking_loop_guard": "close",
+            "add_generation_prompt": true,
+        });
+        let (incoming, mut generation, _) = prepared_with_delimiters(&fixture, body);
+        assert_eq!(incoming.prompt.reasoning_start, Some(false));
+        assert!(incoming.prompt.tokens.contains(&tok_open));
+        assert!(!incoming.prompt.tokens.contains(&tok_close));
+        assert!(incoming.prompt.thinking_loop_output.is_some());
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &vec![tok_b; 160]);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert_eq!(tokens.len(), 160);
+        assert!(!tokens.contains(&tok_close));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_dampens, 0);
+
+        // Also test the fallback path (`thinking_loop_output: None`, `reasoning_start: Some(false)`)
+        // to prove prefill-token scanning does NOT arm `loop_in_thinking` on an unclosed prompt `<think>`.
+        let (mut synth_inc, mut synth_gen) = fixture.incoming(vec![tok_open, tok_b], 160);
+        synth_inc.prompt.thinking_loop_guard = crate::server::ThinkingLoopGuardMode::Close;
+        synth_inc.prompt.thinking_loop_close = vec![tok_close];
+        synth_inc.prompt.reasoning_start = Some(false);
+        let (events_tx, events_rx) = async_mpsc::channel(512);
+        synth_inc.events = events_tx;
+        synth_gen.events = events_rx;
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![synth_inc])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &vec![tok_b; 160]);
+        let (tokens, finished, _) = budget_events(&mut synth_gen);
+        assert_eq!(tokens.len(), 160);
+        assert!(!tokens.contains(&tok_close));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 0);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_dampens, 0);
+    }
+
+    // (d) Multi-token-open reasoning (`ChannelThought`, where `think_delimiters.0 == None`)
+    //     MUST detect repetition loops via `Decoder::reasoning_open()` and inject `<channel|>`.
+    {
+        let mut fixture = Fixture::with_template(
+            b"a{% mark %}assistant",
+            &["<eos>", "<|channel>", "<channel|>"],
+            &["t", "h", "o", "u", "g", "thought"],
+        );
+        fixture.config.sampling_ranges.temperature =
+            Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+        fixture.config.prepared_sequence_tokens = 1024;
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.contract.frontend.assistant_marker = "assistant".into();
+        fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ChannelThought,
+            open: "<|channel>thought".into(),
+            close: "<channel|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+
+        let tok_chan_open = fixture
+            .frontend
+            .tokenizer()
+            .token_to_id("<|channel>")
+            .unwrap();
+        let tok_thought = fixture.frontend.tokenizer().token_to_id("thought").unwrap();
+        let tok_chan_close = fixture
+            .frontend
+            .tokenizer()
+            .token_to_id("<channel|>")
+            .unwrap();
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 200,
+            "temperature": 0.0,
+            "thinking_loop_guard": "close",
+            "add_generation_prompt": true,
+        });
+        let (incoming, mut generation, _) = prepared_with_delimiters(&fixture, body);
+        assert_eq!(incoming.prompt.thinking_loop_close, vec![tok_chan_close]);
+        assert!(incoming.prompt.thinking_loop_output.is_some());
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        // Confirm multi-token opener has no single-token start delimiter!
+        assert_eq!(worker.think_delimiters.0, None);
+        assert_eq!(worker.think_delimiters.1, Some(tok_chan_close));
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+        // `tok_thought` opens reasoning (window #1); 127× `tok_b` reaches window len 128
+        // (checks & resets `since_check`), then 8 more `tok_b` hits `CHECK_STRIDE == 8` with
+        // 135× `tok_b` >= 128 and triggers close injection at generated token #137 + close = 138.
+        let mut samples = vec![tok_chan_open, tok_thought];
+        samples.extend(std::iter::repeat_n(tok_b, 135));
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &samples);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert!(finished.is_empty());
+        assert_eq!(tokens.len(), 138);
+        assert_eq!(tokens[137], tok_chan_close);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 1);
+        let (parked_inc, parked) = worker.parked.front().unwrap();
+        assert_eq!(*parked_inc.prompt.tokens.last().unwrap(), tok_chan_close);
+        assert_eq!(parked.carried.generated_tokens, 138);
+        assert_eq!(parked_inc.prompt.max_new_tokens, 62);
+    }
+
+    // (e) `W6-NIT-01`: Incomplete trailing UTF-8 byte sequence before `thinking_loop_guard` close
+    //     is trimmed from the parked prompt history before appending `</think>`.
+    {
+        let mut fixture = Fixture::with_template(
+            b"a{% mark %}assistant<think>",
+            &["<eos>", "<think>", "</think>"],
+            &["\u{00E2}"],
+        );
+        fixture.frontend.prepare_token_bytes().unwrap();
+        fixture.config.sampling_ranges.temperature =
+            Some(crate::model::SamplingRange { min: 0.0, max: 2.0 });
+        fixture.config.prepared_sequence_tokens = 1024;
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.contract.frontend.assistant_marker = "assistant".into();
+        fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+
+        let tok_b = fixture.frontend.tokenizer().token_to_id("b").unwrap();
+        let tok_e2 = fixture.frontend.tokenizer().token_to_id("\u{00E2}").unwrap();
+        let tok_close = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 200,
+            "temperature": 0.0,
+            "thinking_loop_guard": "close",
+            "add_generation_prompt": true,
+        });
+        let (incoming, mut _generation, prompt_tokens) = prepared_with_delimiters(&fixture, body);
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+        // 64 repeats of [b, e2] = 128 tokens ending with lone leading UTF-8 byte 0xE2.
+        let mut samples = Vec::with_capacity(128);
+        for _ in 0..64 {
+            samples.push(tok_b);
+            samples.push(tok_e2);
+        }
+        let mut sequence = 0u64;
+        budget_pass(&mut worker, &mut sequence, &samples);
+        assert_eq!(worker.metrics.snapshot(false).thinking_loop_guard_closes, 1);
+        let (parked_inc, _) = worker.parked.front().unwrap();
+        // Trailing lone 0xE2 byte token must be trimmed right before </think>.
+        let len = parked_inc.prompt.tokens.len();
+        assert_eq!(len, prompt_tokens + 128);
+        assert_eq!(parked_inc.prompt.tokens[len - 2], tok_b);
+        assert_eq!(parked_inc.prompt.tokens[len - 1], tok_close);
+    }
 }
