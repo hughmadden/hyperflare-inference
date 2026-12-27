@@ -945,6 +945,7 @@ async fn resume_stream(
             st.allow_channels = Some(allowed.into_iter().collect());
         }
         let outcome = if prefill_only {
+            st.commit_delivered_inputs(&staged_seqs, &staged_input_tokens);
             Ok(crate::stream::SpeculativeAcceptOutcome {
                 action: crate::stream::SpeculativeCommitAction::CheckpointPark,
                 accepted_tokens: 0,
@@ -958,13 +959,19 @@ async fn resume_stream(
                 released_tools: 0,
             })
         } else {
-            st.accept_speculative_block(&proposed, false, false, false)
+            st.accept_speculative_block_with_inputs(
+                &staged_seqs,
+                &staged_input_tokens,
+                &proposed,
+                false,
+                false,
+                false,
+            )
         };
         let accept = match outcome {
             Ok(a) => a,
             Err(err) => return stream_error_response(err),
         };
-        st.commit_delivered_inputs(&staged_seqs, &staged_input_tokens);
         let rolled_back_tokens = proposed.len().saturating_sub(accept.accepted_tokens);
         st.phase = if st.dsml_parser.in_tool_group() {
             StreamPhase::WaitingToolResults

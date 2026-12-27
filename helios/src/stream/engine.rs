@@ -572,6 +572,13 @@ impl StreamState {
             if delivery == Delivery::Pause && !item.images.is_empty() {
                 self.parked_images.retain(|img| img.input_seq != seq);
             }
+            let formatted_turn = match (item.role.as_str(), item.tool_call_id.as_deref()) {
+                ("tool", Some(call_id)) => format!("\n[{}:{call_id}]\n{}\n", item.role, item.text),
+                _ => format!("\n[{}]\n{}\n", item.role, item.text),
+            };
+            // Append to authoritative transcript strictly WITHOUT touching `marker_tail`
+            // or `dsml_parser` so untrusted inputs cannot forge channel markers or tool calls.
+            self.committed_text.push_str(&formatted_turn);
             self.turn_deltas.push(TurnDelta {
                 seq,
                 role: item.role,
@@ -634,6 +641,31 @@ impl StreamState {
     /// 5. Emit `ChannelChanged` and `TokenCommitted` interleaved in exact committed order.
     pub fn accept_speculative_block(
         &mut self,
+        proposed: &[(u32, Vec<u8>)],
+        has_pending: bool,
+        has_error: bool,
+        deferred_prefill: bool,
+    ) -> std::result::Result<SpeculativeAcceptOutcome, StreamError> {
+        self.accept_speculative_block_with_inputs(
+            &[],
+            &[],
+            proposed,
+            has_pending,
+            has_error,
+            deferred_prefill,
+        )
+    }
+
+    /// Transactionally accept a speculative block together with staged inputs.
+    ///
+    /// Runs all trial decoding, marker/channel guards, `decide_stream_commit`, and
+    /// DSML parsing before mutating any state, then commits staged inputs (`U`) BEFORE
+    /// accepted model output (`A`) so `committed_tokens` and `committed_text` stay in
+    /// exact chronological `S + U + A` order.
+    pub fn accept_speculative_block_with_inputs(
+        &mut self,
+        staged_seqs: &[u64],
+        staged_input_tokens: &[u32],
         proposed: &[(u32, Vec<u8>)],
         has_pending: bool,
         has_error: bool,
@@ -776,7 +808,8 @@ impl StreamState {
             Vec::new()
         };
 
-        // Commit token IDs, decoder, text, fragments, and telemetry atomically in token order.
+        // Commit staged inputs FIRST, then accepted model tokens/text in exact chronological order.
+        self.commit_delivered_inputs(staged_seqs, staged_input_tokens);
         let mut final_text = String::new();
         for (token_id, raw_bytes) in &proposed[..accepted] {
             self.committed_tokens.push(*token_id);

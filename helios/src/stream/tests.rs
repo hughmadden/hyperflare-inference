@@ -668,3 +668,65 @@ fn atomic_delete_preserves_replacement_owner_and_evaluate_json_has_both_fields()
     assert!(val.get("logprobs").and_then(|v| v.as_array()).is_some());
     assert!(val.get("probabilities").and_then(|v| v.as_array()).is_some());
 }
+
+#[test]
+fn delivered_inputs_precede_model_output_in_transcript_without_forging_markers() {
+    let mut st = make_state(Class::Interactive, CommitParityMode::Rollback);
+    // Input carries `<ch1` (trailing partial marker); subsequent model `>` must NOT switch to channel 1.
+    let seq = match st
+        .enqueue_input(StreamInputRequest {
+            role: "user".into(),
+            text: "ALPHA <ch1".into(),
+            delivery: Delivery::Now,
+            tool_call_id: None,
+            images: Vec::new(),
+            allow_channels: None,
+            absorb: false,
+        })
+        .unwrap()
+    {
+        EnqueueOutcome::Queued { seq, .. } => seq,
+        other => panic!("unexpected enqueue outcome: {other:?}"),
+    };
+    let input_tokens = vec![200u32, 201];
+    let proposed = vec![(300u32, b">".to_vec()), (301u32, b"BETA".to_vec())];
+    let outcome = st
+        .accept_speculative_block_with_inputs(&[seq], &input_tokens, &proposed, false, false, false)
+        .unwrap();
+    assert_eq!(outcome.active_channel, crate::stream::types::Channel(0));
+
+    let summary = st.summary_with_transcript(true);
+    let ids = summary.committed_token_ids.unwrap();
+    // Initial system tokens [10, 11, 12], then U [200, 201], then A [300, 301].
+    assert_eq!(ids, vec![10, 11, 12, 200, 201, 300, 301]);
+    let transcript = summary.transcript.unwrap();
+    let u_pos = transcript.find("ALPHA <ch1").expect("input text missing");
+    let a_pos = transcript.find(">BETA").expect("model text missing");
+    assert!(u_pos < a_pos, "input must precede model output: {transcript:?}");
+    assert!(!transcript.contains("</ch1>"));
+
+    // Standalone commit_delivered_inputs (prefill_only / absorb) also preserves text without touching markers.
+    let seq2 = match st
+        .enqueue_input(StreamInputRequest {
+            role: "tool".into(),
+            text: "GAMMA <ch1>".into(),
+            delivery: Delivery::Now,
+            tool_call_id: Some("call-7".into()),
+            images: Vec::new(),
+            allow_channels: None,
+            absorb: true,
+        })
+        .unwrap()
+    {
+        EnqueueOutcome::Queued { seq, .. } => seq,
+        other => panic!("unexpected enqueue outcome: {other:?}"),
+    };
+    st.commit_delivered_inputs(&[seq2], &[202]);
+    let summary2 = st.summary_with_transcript(true);
+    let transcript2 = summary2.transcript.unwrap();
+    assert!(transcript2.contains("[tool:call-7]\nGAMMA <ch1>\n"), "{transcript2:?}");
+    let out2 = st
+        .accept_speculative_block(&[(302u32, b"ok".to_vec())], false, false, false)
+        .unwrap();
+    assert_eq!(out2.active_channel, crate::stream::types::Channel(0));
+}
