@@ -2242,23 +2242,29 @@ impl PayloadSource {
                 .deployment()
                 .and_then(|deployment| deployment.engram.as_ref())
             {
-                for table in &engram.tables {
-                    for plane in [&table.weights, &table.scales] {
-                        if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
-                            ids.insert(slice.payload_id.clone());
-                        }
-                    }
-                    // Only planes the verified ranks own are part of this host's closure; a
-                    // rank-selective copy does not hold its siblings' partitions.
-                    let verified_ranks = self.authorized.verified().ranks();
-                    for shard in table
-                        .shards
+                let verified_ranks = self.authorized.verified().ranks();
+                let owns_engram = engram.owner_ranks.is_empty()
+                    || verified_ranks
                         .iter()
-                        .filter(|shard| verified_ranks.iter().any(|rank| rank.rank == shard.rank))
-                    {
-                        for plane in [&shard.weights, &shard.scales] {
+                        .any(|rank| engram.owner_ranks.contains(&rank.rank));
+                if owns_engram {
+                    for table in &engram.tables {
+                        for plane in [&table.weights, &table.scales] {
                             if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
                                 ids.insert(slice.payload_id.clone());
+                            }
+                        }
+                        // Only planes the verified ranks own are part of this host's closure; a
+                        // rank-selective copy does not hold its siblings' partitions.
+                        for shard in table
+                            .shards
+                            .iter()
+                            .filter(|shard| verified_ranks.iter().any(|rank| rank.rank == shard.rank))
+                        {
+                            for plane in [&shard.weights, &shard.scales] {
+                                if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
+                                    ids.insert(slice.payload_id.clone());
+                                }
                             }
                         }
                     }
@@ -2629,9 +2635,17 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
         .engram
         .as_ref()
         .map(|engram| -> Result<wire::Engram> {
+            let owns_unpartitioned = engram.owner_ranks.is_empty()
+                || verified
+                    .ranks()
+                    .iter()
+                    .any(|rank| engram.owner_ranks.contains(&rank.rank));
             let mut tables = Vec::new();
             for table in &engram.tables {
                 let plane = |value: &Option<crate::core::schema::wire::PayloadUse>| {
+                    if !owns_unpartitioned {
+                        return Ok(None);
+                    }
                     value.as_ref().map(|use_| token_span(use_)).transpose()
                 };
                 tables.push(wire::EngramTable {
@@ -2723,6 +2737,8 @@ impl PayloadVerifiedCore {
             .map(|cluster| super::model::ClusterIdentity {
                 world: cluster.world,
                 export: cluster.export_id.clone(),
+                topology: super::protobuf::wire::ClusterTopology::try_from(cluster.topology)
+                    .unwrap_or(super::protobuf::wire::ClusterTopology::TopologyUnspecified),
             })
     }
     /// SHA-256 of the exact signed envelope bytes this core verified.
@@ -2813,16 +2829,21 @@ impl PayloadVerifiedCore {
                 },
             );
         }
-        let architecture: [i32; 2] = deployment
+        let default_architecture: [i32; 2] = deployment
             .architecture
             .as_slice()
             .try_into()
             .map_err(|_| invalid("deployment architecture must name a compute capability"))?;
         let mut cores = Vec::with_capacity(verified.ranks().len());
         for rank in verified.ranks() {
+            let rank_arch: [i32; 2] = deployment
+                .rank_architectures
+                .get(rank.rank as usize)
+                .and_then(|entry| entry.architecture.as_slice().try_into().ok())
+                .unwrap_or(default_architecture);
             cores.push(super::protobuf::payload_rank(
                 rank,
-                architecture,
+                rank_arch,
                 &placements,
             )?);
         }
@@ -3437,6 +3458,8 @@ impl PayloadAuthorizedCore {
             .map(|cluster| super::model::ClusterIdentity {
                 world: cluster.world,
                 export: cluster.export_id.clone(),
+                topology: super::protobuf::wire::ClusterTopology::try_from(cluster.topology)
+                    .unwrap_or(super::protobuf::wire::ClusterTopology::TopologyUnspecified),
             })
     }
     /// SHA-256 of the exact signed envelope bytes this core verified.

@@ -509,7 +509,13 @@ struct ParallelCoordinator<E: ParallelRankEngine> {
     shutdown: Option<Shutdown>,
     timeout: Duration,
     last_poll: Option<Instant>,
+    /// True for asymmetric hub-and-spoke topologies where coordinator and compute peers
+    /// intentionally expose different graph/output/cache layouts and tuning lists.
+    hub_spoke: bool,
 }
+
+const TUNE_INDEPENDENT: usize = usize::MAX;
+const HELLO_HUB_SPOKE_MAGIC: &[u8; 4] = b"HS15";
 
 /// Rank zero owns request scheduling; peer processes execute identical graph steps.
 /// Two frame slots include preparation and unconsumed all-rank completions.
@@ -521,7 +527,24 @@ impl TensorParallelExecutor {
     /// distinct prepared rank in order 1..world; every owner includes its b12x IPC
     /// runtime and remains retained until coordinated shutdown confirms drain.
     pub unsafe fn new(manifest: ExecutionManifest, sockets: Vec<RankStream>) -> Result<Self> {
-        ParallelCoordinator::new_with(manifest, sockets, |manifest| {
+        ParallelCoordinator::new_with_mode(manifest, sockets, false, |manifest| {
+            // SAFETY: The caller retains all rank-local prepared resources through drain.
+            unsafe { GraphExecutor::new_unstarted(manifest) }
+        })
+        .map(Self)
+    }
+
+    /// Asymmetric hub-and-spoke coordinator entry point where compute peers expose their own
+    /// routed-compute manifests and tuning graph lists.
+    ///
+    /// # Safety
+    /// Same ownership invariants as [`Self::new`].
+    #[allow(dead_code)]
+    pub(crate) unsafe fn new_hub_spoke(
+        manifest: ExecutionManifest,
+        sockets: Vec<RankStream>,
+    ) -> Result<Self> {
+        ParallelCoordinator::new_with_mode(manifest, sockets, true, |manifest| {
             // SAFETY: The caller retains all rank-local prepared resources through drain.
             unsafe { GraphExecutor::new_unstarted(manifest) }
         })
@@ -530,9 +553,19 @@ impl TensorParallelExecutor {
 }
 
 impl<E: ParallelRankEngine> ParallelCoordinator<E> {
+    #[cfg(test)]
     fn new_with(
         manifest: ExecutionManifest,
         sockets: Vec<RankStream>,
+        make_local: impl FnOnce(ExecutionManifest) -> Result<E>,
+    ) -> Result<Self> {
+        Self::new_with_mode(manifest, sockets, false, make_local)
+    }
+
+    fn new_with_mode(
+        manifest: ExecutionManifest,
+        sockets: Vec<RankStream>,
+        hub_spoke: bool,
         make_local: impl FnOnce(ExecutionManifest) -> Result<E>,
     ) -> Result<Self> {
         let world = sockets.len() + 1;
@@ -562,7 +595,16 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             let mut channel = Channel::new(socket)?;
             let hello = channel.receive(HELLO)?;
             let mut reader = Reader(&hello);
-            if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
+            if hub_spoke {
+                if reader.bytes(HELLO_HUB_SPOKE_MAGIC.len())? != HELLO_HUB_SPOKE_MAGIC {
+                    return Err(invalid(
+                        "hub-and-spoke coordinator requires asymmetric hub-and-spoke peer HELLO",
+                    ));
+                }
+                if reader.number()? != index + 1 || reader.number()? != world {
+                    return Err(invalid("hub-and-spoke rank identity or world size differs"));
+                }
+            } else if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
                 return Err(invalid(
                     "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs",
                 ));
@@ -574,32 +616,70 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         // SAFETY: The caller retains all rank-local prepared resources through drain.
         let mut local = make_local(manifest)?;
         let startup = (|| -> Result<()> {
-            for index in local.manifest().referenced_tuning_graphs() {
-                let mut bytes = Vec::new();
-                number(&mut bytes, index);
-                for (sent, peer) in peers.iter_mut().enumerate() {
-                    if let Err(error) = peer.channel.send(TUNE, &bytes) {
-                        // A failed socket write may have delivered the complete command.
-                        eprintln!("startup rank {sent} dispatch is unconfirmed: {error}; terminating the CUDA process");
+            if hub_spoke {
+                // Each hub-and-spoke rank runs its own referenced tuning graphs behind one common
+                // readiness barrier so asymmetric ranks with different or empty lists never fail.
+                let mut failure = None;
+                for index in local.manifest().referenced_tuning_graphs() {
+                    if let Err(error) = local.run_tuning_graph(index) {
+                        failure.get_or_insert(error);
+                        break;
+                    }
+                }
+                let local_err = failure.as_ref().map(|e| e.to_string()).unwrap_or_default();
+                for peer in &mut peers {
+                    if let Err(error) = peer.channel.send(TUNE, local_err.as_bytes()) {
+                        eprintln!("startup rank tuning sync failed: {error}; terminating the CUDA process");
                         std::process::abort();
                     }
                 }
-                let mut failure = local.run_tuning_graph(index).err();
                 for peer in &mut peers {
                     match peer.channel.receive(TUNED) {
-                        Ok(reply) if reply.starts_with(&bytes) => {
-                            if reply.len() != bytes.len() {
-                                failure.get_or_insert_with(|| invalid(String::from_utf8_lossy(&reply[bytes.len()..]).into_owned()));
-                            }
+                        Ok(reply) if reply.is_empty() => {}
+                        Ok(reply) => {
+                            failure.get_or_insert_with(|| {
+                                invalid(String::from_utf8_lossy(&reply).into_owned())
+                            });
                         }
-                        reply => {
-                            let message = reply.err().map_or_else(|| "rank tuning completion identity differs".to_string(), |error| error.to_string());
-                            eprintln!("startup rank completion is unconfirmed: {message}; terminating the CUDA process");
+                        Err(error) => {
+                            eprintln!("startup rank completion is unconfirmed: {error}; terminating the CUDA process");
                             std::process::abort();
                         }
                     }
                 }
                 if let Some(error) = failure { return Err(error); }
+            } else {
+                for index in local.manifest().referenced_tuning_graphs() {
+                    let mut bytes = Vec::new();
+                    number(&mut bytes, index);
+                    for (sent, peer) in peers.iter_mut().enumerate() {
+                        if let Err(error) = peer.channel.send(TUNE, &bytes) {
+                            eprintln!("startup rank {sent} dispatch is unconfirmed: {error}; terminating the CUDA process");
+                            std::process::abort();
+                        }
+                    }
+                    let mut failure = local.run_tuning_graph(index).err();
+                    for peer in &mut peers {
+                        match peer.channel.receive(TUNED) {
+                            Ok(reply) if reply.starts_with(&bytes) => {
+                                if reply.len() != bytes.len() {
+                                    failure.get_or_insert_with(|| {
+                                        invalid(String::from_utf8_lossy(&reply[bytes.len()..]).into_owned())
+                                    });
+                                }
+                            }
+                            reply => {
+                                let message = reply.err().map_or_else(
+                                    || "rank tuning completion identity differs".to_string(),
+                                    |error| error.to_string(),
+                                );
+                                eprintln!("startup rank completion is unconfirmed: {message}; terminating the CUDA process");
+                                std::process::abort();
+                            }
+                        }
+                    }
+                    if let Some(error) = failure { return Err(error); }
+                }
             }
             for peer in &mut peers { peer.channel.send(READY, &[])?; }
             local.finish_startup()?;
@@ -678,6 +758,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             shutdown: None,
             timeout: TIMEOUT,
             last_poll: None,
+            hub_spoke,
         })
     }
 }
@@ -1420,8 +1501,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                             self.local.manifest().completion_fields(),
                             allow_audio_output_samples,
                         )?;
-                        let output_digests =
-                            wire::output_digests(&mut reader, self.local.manifest(), graph)?;
+                        let output_digests = if self.hub_spoke {
+                            Vec::new()
+                        } else {
+                            wire::output_digests(&mut reader, self.local.manifest(), graph)?
+                        };
                         reader.end()?;
                         let completion = FrameCompletion {
                             logprobs: None,
@@ -1490,6 +1574,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     }
 
     fn flush_grammar_masks(&mut self) -> Result<()> {
+        if self.hub_spoke {
+            return Ok(());
+        }
         let Some(rx) = self.grammar_rx.as_ref() else {
             return Ok(());
         };
@@ -1634,12 +1721,17 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         let peer_digests = frame.peer_output_digests;
         for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
             let completion = completion.unwrap();
-            let agreement = if uses_speculative_agreement(descriptor) {
-                agree_speculative
-            } else { agree };
-            agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-            protocol::agree_output_digests(&root_digests, &peer_digests[index])
-                .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+            if !self.hub_spoke {
+                let agreement = if uses_speculative_agreement(descriptor) {
+                    agree_speculative
+                } else {
+                    agree
+                };
+                agreement(&root, &completion)
+                    .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+                protocol::agree_output_digests(&root_digests, &peer_digests[index])
+                    .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+            }
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
@@ -2265,7 +2357,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Ok(());
         }
         let order = self.local.manifest().referenced_tuning_graphs();
-        if order.is_empty() {
+        if !self.hub_spoke && order.is_empty() {
             let error = invalid(
                 "multi-host wake for Execution.async_transfers core requires referenced Execution.tuning_graphs",
             );
@@ -2282,6 +2374,79 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         let socket_deadline = tuning_deadline + drain_cushion;
         let operation = (|| -> Result<()> {
             let mut bytes = Vec::with_capacity(16);
+            if self.hub_spoke {
+                let Some(remaining) = tuning_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(Error::execution(
+                        crate::ExecutionError::Drain,
+                        "hub-and-spoke wake tuning exceeded aggregate completion deadline",
+                    ));
+                };
+                if let Some(collectives) = &self.local.manifest().collectives {
+                    collectives.check_running()?;
+                }
+                self.local.manifest().check_async_transfers()?;
+                let remaining_ms = remaining
+                    .as_millis()
+                    .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
+                    .min(super::transport::WAKE_TUNING_TIMEOUT.as_millis())
+                    .max(1) as usize;
+                bytes.clear();
+                number(&mut bytes, TUNE_INDEPENDENT);
+                number(&mut bytes, remaining_ms);
+                for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                    #[cfg(not(unix))]
+                    peer.channel.nonblocking(false)?;
+                    if let Err(error) = peer.channel.send(TUNE, &bytes) {
+                        return Err(invalid(format!(
+                            "wake tuning dispatch to rank {} failed: {error}",
+                            peer_idx + 1,
+                        )));
+                    }
+                }
+                let local_deadline = tuning_deadline.max(Instant::now() + Duration::from_millis(1));
+                let mut failure = None;
+                for index in order {
+                    if let Err(error) = self.local.replay_wake_tuning_graph(index, local_deadline) {
+                        failure.get_or_insert(error);
+                        break;
+                    }
+                }
+                for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                    match peer.channel.receive_until(TUNED, socket_deadline) {
+                        Ok(reply) if reply.starts_with(&bytes) => {
+                            if reply.len() != bytes.len() {
+                                let msg = String::from_utf8_lossy(&reply[bytes.len()..]);
+                                failure.get_or_insert_with(|| {
+                                    invalid(format!(
+                                        "rank {} wake tuning failed: {msg}",
+                                        peer_idx + 1,
+                                    ))
+                                });
+                            }
+                        }
+                        Ok(_) => {
+                            return Err(invalid(format!(
+                                "rank {} wake tuning completion identity differs",
+                                peer_idx + 1,
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(invalid(format!(
+                                "rank {} wake tuning completion failed: {error}",
+                                peer_idx + 1,
+                            )));
+                        }
+                    }
+                }
+                self.watchdog_state.record_progress();
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                return Ok(());
+            }
             for index in order {
                 // Validate rank zero's local preconditions and remaining deadline BEFORE
                 // broadcasting `TUNE` so a local fault or expired budget never strands healthy
@@ -2666,6 +2831,7 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
     Ok(())
 }
 
+#[cfg(test)]
 fn serve_rank_loop<E: ParallelRankEngine>(
     executor: &mut E,
     channel: &mut Channel,
@@ -2673,6 +2839,26 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     watchdog_state: &Arc<WatchdogState>,
     timeout: Duration,
     sleep_controller: Option<&Arc<dyn SleepController>>,
+) -> Result<()> {
+    serve_rank_loop_mode(
+        executor,
+        channel,
+        leases,
+        watchdog_state,
+        timeout,
+        sleep_controller,
+        false,
+    )
+}
+
+fn serve_rank_loop_mode<E: ParallelRankEngine>(
+    executor: &mut E,
+    channel: &mut Channel,
+    leases: &mut crate::offload::PeerGraphLeases,
+    watchdog_state: &Arc<WatchdogState>,
+    timeout: Duration,
+    sleep_controller: Option<&Arc<dyn SleepController>>,
+    hub_spoke: bool,
 ) -> Result<()> {
     #[cfg(unix)]
     channel.nonblocking(true)?;
@@ -3102,6 +3288,43 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         ));
                     }
                     let order = executor.manifest().referenced_tuning_graphs();
+                    if index == TUNE_INDEPENDENT {
+                        let peer_budget = Duration::from_millis(remaining_ms as u64)
+                            .min(super::transport::WAKE_TUNING_TIMEOUT);
+                        let deadline = match wake_tuning_state {
+                            WakeTuningState::Closed => {
+                                return Err(invalid(
+                                    "rank wake tuning arrived without a preceding successful WAKE",
+                                ));
+                            }
+                            WakeTuningState::Ready => Instant::now() + peer_budget,
+                            WakeTuningState::Active { .. } => {
+                                return Err(invalid(
+                                    "independent hub-spoke wake tuning cannot overlap per-graph wake tuning",
+                                ));
+                            }
+                        };
+                        let mut reply = bytes;
+                        let mut tuning_result = Ok(());
+                        for gidx in order {
+                            if let Err(error) = executor.replay_wake_tuning_graph(gidx, deadline) {
+                                tuning_result = Err(error);
+                                break;
+                            }
+                        }
+                        wake_tuning_state = WakeTuningState::Closed;
+                        if let Err(error) = &tuning_result {
+                            reply.extend(error.to_string().as_bytes());
+                        }
+                        channel.send(TUNED, &reply)?;
+                        watchdog_state.record_progress();
+                        if let Err(error) = tuning_result
+                            && executor.has_undrained_tuning()
+                        {
+                            return Err(error);
+                        }
+                        continue;
+                    }
                     if order.is_empty() {
                         return Err(invalid(
                             "rank wake tuning arrived for a core without referenced Execution.tuning_graphs",
@@ -3265,7 +3488,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             leases.release_through(completed.fence);
             started.pop_front();
             wire::completion_into(&completed, &mut completion_buf);
-            wire::append_output_digests(&mut completion_buf, &completed.outputs);
+            if !hub_spoke {
+                wire::append_output_digests(&mut completion_buf, &completed.outputs);
+            }
             channel.send(COMPLETE, &completion_buf)?;
             watchdog_state.record_progress();
         }
@@ -3512,7 +3737,7 @@ pub unsafe fn serve_rank_with_sleep(
             };
         }
     };
-    serve_rank_with_controller(socket, rank, world, leases, executor, sleep_controller)
+    serve_rank_with_mode(socket, rank, world, leases, executor, sleep_controller, false)
 }
 
 #[cfg(test)]
@@ -3523,9 +3748,22 @@ fn serve_rank_with<E: ParallelRankEngine>(
     leases: crate::offload::PeerGraphLeases,
     executor: E,
 ) -> Shutdown {
-    serve_rank_with_controller(socket, rank, world, leases, executor, None)
+    serve_rank_with_mode(socket, rank, world, leases, executor, None, false)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
+fn serve_hub_spoke_rank_with<E: ParallelRankEngine>(
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    leases: crate::offload::PeerGraphLeases,
+    executor: E,
+) -> Shutdown {
+    serve_rank_with_mode(socket, rank, world, leases, executor, None, true)
+}
+
+#[cfg(test)]
 fn serve_rank_with_controller<E: ParallelRankEngine>(
     socket: RankStream,
     rank: usize,
@@ -3533,6 +3771,18 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
     leases: crate::offload::PeerGraphLeases,
     executor: E,
     sleep_controller: Option<Arc<dyn SleepController>>,
+) -> Shutdown {
+    serve_rank_with_mode(socket, rank, world, leases, executor, sleep_controller, false)
+}
+
+fn serve_rank_with_mode<E: ParallelRankEngine>(
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    leases: crate::offload::PeerGraphLeases,
+    executor: E,
+    sleep_controller: Option<Arc<dyn SleepController>>,
+    hub_spoke: bool,
 ) -> Shutdown {
     // Rebind in original serve_rank declaration order so local-variable LIFO drop
     // guarantees executor always drops before leases on return, error, or unwind.
@@ -3554,20 +3804,41 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
         let mut channel = Channel::new(socket)?;
         let result = (|| -> Result<()> {
             let mut hello = Vec::new();
+            if hub_spoke {
+                hello.extend_from_slice(HELLO_HUB_SPOKE_MAGIC);
+            }
             number(&mut hello, rank);
             number(&mut hello, world);
             hello.extend(layout(executor.manifest()));
             channel.send(HELLO, &hello)?;
-            for index in executor.manifest().referenced_tuning_graphs() {
-                let Some(bytes) = startup_message(&mut channel, &mut executor, TUNE)? else { return Ok(()); };
-                let mut reader = Reader(&bytes);
-                if reader.number()? != index { return Err(invalid("rank startup tuning order differs")); }
-                reader.end()?;
-                let mut reply = bytes;
-                if let Err(error) = executor.run_tuning_graph(index) {
-                    reply.extend(error.to_string().as_bytes());
+            if hub_spoke {
+                let Some(coord_tune) = startup_message(&mut channel, &mut executor, TUNE)? else { return Ok(()); };
+                let mut reply = Vec::new();
+                for index in executor.manifest().referenced_tuning_graphs() {
+                    if let Err(error) = executor.run_tuning_graph(index) {
+                        reply.extend(error.to_string().as_bytes());
+                        break;
+                    }
                 }
                 channel.send(TUNED, &reply)?;
+                if !coord_tune.is_empty() {
+                    return Err(invalid(String::from_utf8_lossy(&coord_tune).into_owned()));
+                }
+            } else {
+                for expected_index in executor.manifest().referenced_tuning_graphs() {
+                    let Some(bytes) = startup_message(&mut channel, &mut executor, TUNE)? else { return Ok(()); };
+                    let mut reader = Reader(&bytes);
+                    let index = reader.number()?;
+                    reader.end()?;
+                    if index != expected_index {
+                        return Err(invalid("rank startup tuning order differs"));
+                    }
+                    let mut reply = bytes;
+                    if let Err(error) = executor.run_tuning_graph(index) {
+                        reply.extend(error.to_string().as_bytes());
+                    }
+                    channel.send(TUNED, &reply)?;
+                }
             }
             let Some(ready) = startup_message(&mut channel, &mut executor, READY)? else { return Ok(()); };
             if !ready.is_empty() {
@@ -3590,13 +3861,14 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
                 },
             )?);
             flare_eos::prefer_high_capacity_cpus();
-            serve_rank_loop(
+            serve_rank_loop_mode(
                 &mut executor,
                 &mut channel,
                 &mut leases,
                 &watchdog_state,
                 TIMEOUT,
                 sleep_controller.as_ref(),
+                hub_spoke,
             )
         })();
         if let Err(error) = &result {

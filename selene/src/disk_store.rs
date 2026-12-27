@@ -2503,9 +2503,20 @@ pub struct DiskStore {
     thinning: HashSet<PrefixKey>,
     /// Durable named checkpoint pins active on this directory (re-pinned at startup).
     named_pins: HashMap<String, crate::NamedCheckpointPin>,
-    /// Named pins waiting strictly for an in-flight outbound `TransportEvent::Stored`.
-    pending_named_pins: HashMap<PrefixKey, Vec<(String, Option<String>)>>,
+    /// Named pins keyed by pin ID so deletes/replacements cancel superseded pending ops.
+    pending_named_pins: HashMap<String, PendingNamedPin>,
+    /// Monotonic generation counter for pending named pin operations.
+    next_named_pin_gen: u64,
+    /// Terminal outcomes for completed, failed, or cancelled pending named pin ops.
+    named_pin_outcomes: std::collections::VecDeque<crate::store::NamedPinOutcome>,
     pub directory_lock: record::DirectoryLock,
+}
+
+struct PendingNamedPin {
+    id: String,
+    generation: u64,
+    key: PrefixKey,
+    metadata_json: Option<String>,
 }
 
 /// What a disk store keeps to announce its records and serve them as exports.
@@ -2687,6 +2698,8 @@ impl DiskStore {
             thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
             named_pins,
             pending_named_pins: HashMap::new(),
+            next_named_pin_gen: 1,
+            named_pin_outcomes: std::collections::VecDeque::new(),
             directory_lock,
         })
     }
@@ -4705,14 +4718,8 @@ impl DiskStore {
             Ok(()) => result,
             Err(error) => Err(error),
         };
-        if let Some(pending) = self.pending_named_pins.remove(&job.key)
-            && store_ok
-            && result.is_ok()
-        {
-            for (pin_id, metadata_json) in pending {
-                let _ = self.pin_named_checkpoint(&pin_id, job.key, metadata_json);
-            }
-        }
+        let finalize_error = result.as_ref().err().cloned();
+        self.resolve_pending_named_pins(job.key, store_ok && result.is_ok(), pressure, finalize_error);
         self.stats.dropped[5] += u64::from(result.is_err() && !pressure);
         self.stats.held[1] += u64::from(pressure);
         events.push(if pressure {
@@ -4728,6 +4735,157 @@ impl DiskStore {
                 result,
             }
         });
+    }
+
+    fn chain_includes(&self, key: PrefixKey, target: PrefixKey) -> bool {
+        let mut cursor = Some(key);
+        while let Some(current) = cursor {
+            if current == target {
+                return true;
+            }
+            cursor = self.index.node(&current).and_then(|node| node.parent);
+        }
+        false
+    }
+
+    fn chain_has_outbound(&self, key: PrefixKey) -> bool {
+        let mut cursor = Some(key);
+        while let Some(current) = cursor {
+            if self.outbound.values().any(|job| job.key == current) {
+                return true;
+            }
+            cursor = self.index.node(&current).and_then(|node| node.parent);
+        }
+        false
+    }
+
+    fn commit_ready_named_pin(
+        &mut self,
+        id: &str,
+        key: PrefixKey,
+        metadata_json: Option<String>,
+    ) -> Result<crate::NamedCheckpointPin> {
+        if !self.index.complete(&key) {
+            return Err(invalid("checkpoint key is not complete on disk"));
+        }
+        let mut chain = Vec::new();
+        let mut cursor = Some(key);
+        while let Some(current) = cursor {
+            chain.push(current);
+            cursor = self.index.node(&current).and_then(|node| node.parent);
+        }
+        // Require every record file in the chain to exist, sync its data, and sync
+        // each unique parent directory before publishing the pin manifest.
+        let mut synced_dirs = HashSet::new();
+        for k in &chain {
+            let path = self.index[k].location.path.clone();
+            crate::named_pins::sync_file_durable(&path)?;
+            if let Some(parent) = path.parent()
+                && synced_dirs.insert(parent.to_path_buf())
+            {
+                crate::named_pins::sync_dir_durable(parent)?;
+            }
+        }
+        for (pos, k) in chain.iter().enumerate() {
+            if let Err(err) = self.index.pin(k) {
+                for prev in &chain[..pos] {
+                    let _ = self.index.unpin(prev);
+                }
+                return Err(err);
+            }
+        }
+        let pin = crate::NamedCheckpointPin {
+            version: crate::named_pins::NAMED_PIN_SCHEMA_VERSION,
+            id: id.to_owned(),
+            key,
+            ancestors: chain.iter().skip(1).copied().collect(),
+            created_unix_ms: crate::named_pins::now_unix_ms(),
+            metadata_json,
+        };
+        match crate::named_pins::write_pin_manifest_checked(self.directory_lock.path(), &pin) {
+            Ok(_) => {
+                if let Some(old) = self.named_pins.insert(id.to_owned(), pin.clone()) {
+                    let _ = self.unpin_record(&old.key);
+                    for anc in &old.ancestors {
+                        let _ = self.unpin_record(anc);
+                    }
+                }
+                Ok(pin)
+            }
+            Err(err) if err.renamed => {
+                // Rename succeeded before dir sync failed: keep pins and in-memory record
+                // so recovery/retry retains ownership of the visible manifest.
+                if let Some(old) = self.named_pins.insert(id.to_owned(), pin) {
+                    let _ = self.unpin_record(&old.key);
+                    for anc in &old.ancestors {
+                        let _ = self.unpin_record(anc);
+                    }
+                }
+                Err(err.error)
+            }
+            Err(err) => {
+                for k in &chain {
+                    let _ = self.index.unpin(k);
+                }
+                Err(err.error)
+            }
+        }
+    }
+
+    fn resolve_pending_named_pins(
+        &mut self,
+        completed_key: PrefixKey,
+        ok: bool,
+        pressure: bool,
+        error: Option<Error>,
+    ) {
+        let mut ids: Vec<String> = self.pending_named_pins.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            let entry_key = match self.pending_named_pins.get(&id) {
+                Some(entry) => entry.key,
+                None => continue,
+            };
+            let affected = entry_key == completed_key || self.chain_includes(entry_key, completed_key);
+            if !affected {
+                continue;
+            }
+            if !ok {
+                let entry = self.pending_named_pins.remove(&id).unwrap();
+                let reason = if pressure {
+                    invalid("checkpoint write deferred under disk budget pressure")
+                } else {
+                    error
+                        .clone()
+                        .unwrap_or_else(|| invalid("checkpoint write failed before pinning"))
+                };
+                self.named_pin_outcomes.push_back(crate::store::NamedPinOutcome {
+                    id: entry.id,
+                    generation: entry.generation,
+                    key: entry.key,
+                    result: Err(reason),
+                });
+                continue;
+            }
+            if self.index.complete(&entry_key) {
+                let entry = self.pending_named_pins.remove(&id).unwrap();
+                let outcome = self.commit_ready_named_pin(&entry.id, entry.key, entry.metadata_json);
+                self.named_pin_outcomes.push_back(crate::store::NamedPinOutcome {
+                    id: entry.id,
+                    generation: entry.generation,
+                    key: entry.key,
+                    result: outcome,
+                });
+            } else if !self.chain_has_outbound(entry_key) {
+                let entry = self.pending_named_pins.remove(&id).unwrap();
+                self.named_pin_outcomes.push_back(crate::store::NamedPinOutcome {
+                    id: entry.id,
+                    generation: entry.generation,
+                    key: entry.key,
+                    result: Err(invalid("checkpoint ancestor chain is incomplete on disk")),
+                });
+            }
+        }
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -4948,55 +5106,36 @@ impl HostStore for DiskStore {
         crate::named_pins::validate_pin_id(id)?;
         crate::named_pins::validate_metadata_json(metadata_json.as_deref())?;
         if self.index.complete(&key) {
-            let mut chain = Vec::new();
-            let mut cursor = Some(key);
-            while let Some(current) = cursor {
-                chain.push(current);
-                cursor = self.index.node(&current).and_then(|node| node.parent);
+            let res = self.commit_ready_named_pin(id, key, metadata_json);
+            if let Some(superseded) = self.pending_named_pins.remove(id) {
+                self.named_pin_outcomes.push_back(crate::store::NamedPinOutcome {
+                    id: superseded.id,
+                    generation: superseded.generation,
+                    key: superseded.key,
+                    result: Err(invalid("pending named checkpoint pin superseded")),
+                });
             }
-            for k in &chain {
-                let path = self.index[k].location.path.clone();
-                if path.exists() || self.transport.staged().is_some() {
-                    crate::named_pins::sync_file_durable(&path)?;
-                }
-            }
-            for (pos, k) in chain.iter().enumerate() {
-                if let Err(err) = self.index.pin(k) {
-                    for prev in &chain[..pos] {
-                        let _ = self.index.unpin(prev);
-                    }
-                    return Err(err);
-                }
-            }
-            let pin = crate::NamedCheckpointPin {
-                version: crate::named_pins::NAMED_PIN_SCHEMA_VERSION,
-                id: id.to_owned(),
-                key,
-                ancestors: chain.iter().skip(1).copied().collect(),
-                created_unix_ms: crate::named_pins::now_unix_ms(),
-                metadata_json,
-            };
-            if let Err(err) =
-                crate::named_pins::write_pin_manifest(self.directory_lock.path(), &pin)
-            {
-                for k in &chain {
-                    let _ = self.index.unpin(k);
-                }
-                return Err(err);
-            }
-            if let Some(old) = self.named_pins.insert(id.to_owned(), pin.clone()) {
-                let _ = self.unpin_record(&old.key);
-                for anc in &old.ancestors {
-                    let _ = self.unpin_record(anc);
-                }
-            }
-            return Ok(crate::NamedPinStatus::Pinned(pin));
+            return res.map(crate::NamedPinStatus::Pinned);
         }
-        if self.outbound.values().any(|job| job.key == key) {
-            self.pending_named_pins
-                .entry(key)
-                .or_default()
-                .push((id.to_owned(), metadata_json));
+        if self.chain_has_outbound(key) {
+            let generation = self.next_named_pin_gen;
+            self.next_named_pin_gen = self.next_named_pin_gen.wrapping_add(1);
+            if let Some(superseded) = self.pending_named_pins.insert(
+                id.to_owned(),
+                PendingNamedPin {
+                    id: id.to_owned(),
+                    generation,
+                    key,
+                    metadata_json,
+                },
+            ) {
+                self.named_pin_outcomes.push_back(crate::store::NamedPinOutcome {
+                    id: superseded.id,
+                    generation: superseded.generation,
+                    key: superseded.key,
+                    result: Err(invalid("pending named checkpoint pin superseded")),
+                });
+            }
             return Ok(crate::NamedPinStatus::Pending);
         }
         Err(invalid(
@@ -5006,16 +5145,32 @@ impl HostStore for DiskStore {
 
     fn unpin_named_checkpoint(&mut self, id: &str) -> Result<bool> {
         crate::named_pins::validate_pin_id(id)?;
-        let Some(old) = self.named_pins.remove(id) else {
-            let _ = crate::named_pins::remove_pin_manifest(self.directory_lock.path(), id)?;
-            return Ok(false);
-        };
+        let cancelled = self.pending_named_pins.remove(id);
+        if let Some(superseded) = cancelled {
+            self.named_pin_outcomes.push_back(crate::store::NamedPinOutcome {
+                id: superseded.id,
+                generation: superseded.generation,
+                key: superseded.key,
+                result: Err(invalid("pending named checkpoint pin cancelled by delete")),
+            });
+        }
+        if !self.named_pins.contains_key(id) {
+            let removed = crate::named_pins::remove_pin_manifest(self.directory_lock.path(), id)?;
+            return Ok(removed);
+        }
+        // Unlink and fsync directory BEFORE dropping in-memory ownership or pins.
         crate::named_pins::remove_pin_manifest(self.directory_lock.path(), id)?;
-        let _ = self.unpin_record(&old.key);
-        for anc in &old.ancestors {
-            let _ = self.unpin_record(anc);
+        if let Some(old) = self.named_pins.remove(id) {
+            let _ = self.unpin_record(&old.key);
+            for anc in &old.ancestors {
+                let _ = self.unpin_record(anc);
+            }
         }
         Ok(true)
+    }
+
+    fn take_named_pin_outcomes(&mut self) -> Vec<crate::store::NamedPinOutcome> {
+        self.named_pin_outcomes.drain(..).collect()
     }
 
     fn list_named_checkpoints(&self) -> Vec<crate::NamedCheckpointPin> {
@@ -11521,17 +11676,19 @@ mod tests {
                 )
             })
             .collect();
-        let make_records = || {
-            headers
-                .iter()
-                .enumerate()
-                .map(|(age, h)| {
-                    let rec = scanned(&dir, h.clone(), age as u64, true);
-                    fs::write(&rec.path, b"durable-ckpt").unwrap();
-                    rec
-                })
-                .collect::<Vec<_>>()
-        };
+        // Write valid encoded record files once; reopen MUST discover them via the
+        // production scanner without rewriting any file.
+        let initial_records: Vec<_> = headers
+            .iter()
+            .enumerate()
+            .map(|(age, h)| {
+                let rec = scanned(&dir, h.clone(), age as u64, true);
+                let mut content = h.encode().unwrap().to_vec();
+                content.resize(rec.bytes as usize, 0);
+                fs::write(&rec.path, &content).unwrap();
+                rec
+            })
+            .collect();
 
         let log = Rc::new(RefCell::new(Log::default()));
         let mut store = DiskStore::new(
@@ -11540,7 +11697,7 @@ mod tests {
             FINGERPRINT,
             1 << 30,
             geometry(),
-            make_records(),
+            initial_records,
             Box::new(Recorder(log.clone())),
         )
         .unwrap();
@@ -11553,6 +11710,18 @@ mod tests {
         assert!(store.index[&headers[0].key].pinned());
         assert!(store.index[&headers[1].key].pinned());
 
+        // Missing record file fails closed without inserting or mutating pins.
+        let rec2_path = store.index[&headers[2].key].location.path.clone();
+        let rec2_bak = dir.join("rec2.bak");
+        fs::rename(&rec2_path, &rec2_bak).unwrap();
+        assert!(
+            store
+                .pin_named_checkpoint("missing-file", headers[2].key, None)
+                .is_err()
+        );
+        assert!(store.get_named_checkpoint("missing-file").is_none());
+        fs::rename(&rec2_bak, &rec2_path).unwrap();
+
         // Tight limit triggering both row thinning and eviction must preserve parent & root.
         let used = store.used();
         store.set_limit(used.saturating_sub(ROW_RECORD));
@@ -11562,14 +11731,24 @@ mod tests {
         assert!(store.get_named_checkpoint("anchor-1").is_some());
         drop(store);
 
-        // Reopen DiskStore from the same directory; startup re-pins full ancestor chain.
+        // Reopen DiskStore using the production scanner (do NOT rewrite files).
+        let lock = crate::testing::directory_lock(&dir).unwrap();
+        let rank_sizes = record::rank_sizes(&geometry());
+        let rescanned = record::scan(
+            &lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            PAGE_TOKENS,
+            &rank_sizes,
+        )
+        .unwrap();
         let mut reopened = DiskStore::new(
-            crate::testing::directory_lock(&dir).unwrap(),
+            lock,
             IDENTITY,
             FINGERPRINT,
             1 << 30,
             geometry(),
-            make_records(),
+            rescanned,
             Box::new(Recorder(Rc::new(RefCell::new(Log::default())))),
         )
         .unwrap();
@@ -11589,7 +11768,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_named_pin_waits_for_stored_event_and_aborts_on_store_failure() {
+    fn pending_named_pin_waits_for_chain_handles_delete_supersede_and_failure() {
         let dir = std::env::temp_dir().join(format!(
             "flare-selene-pin-pending-{}-{}",
             std::process::id(),
@@ -11598,7 +11777,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let full = history(2 * PAGE_TOKENS);
+        let full = history(3 * PAGE_TOKENS);
         let log = Rc::new(RefCell::new(Log::default()));
         let mut store = DiskStore::new(
             crate::testing::directory_lock(&dir).unwrap(),
@@ -11612,31 +11791,11 @@ mod tests {
         .unwrap();
         let mut ids = Ids::new();
 
-        let cp_ok = checkpoint(&mut ids, &full, PAGE_TOKENS, None, pages(0..1), 1, StateSlotId(0));
-        assert_eq!(store.store(&cp_ok).unwrap(), StoreOutcome::Queued);
-        let ok_job_id = last_job_id(&log);
-        let pending = store
-            .pin_named_checkpoint("pending-ok", cp_ok.key, None)
-            .unwrap();
-        assert_eq!(pending, crate::NamedPinStatus::Pending);
-        assert!(!crate::named_pins::pin_manifest_path(&dir, "pending-ok").exists());
-
-        let rec_path = store.index[&cp_ok.key].location.path.clone();
-        fs::write(&rec_path, b"durable-ckpt").unwrap();
-        let committed_len = store.index[&cp_ok.key].location.header.length_with_row();
-        complete(
-            &log,
-            TransportEvent::Stored {
-                id: ok_job_id,
-                result: Ok(committed_len),
-                header: Some(Box::new(store.index[&cp_ok.key].location.header.clone())),
-            },
-            &mut store,
-        );
-        assert!(crate::named_pins::pin_manifest_path(&dir, "pending-ok").exists());
-        assert!(store.index[&cp_ok.key].pinned());
-
-        let cp_err = checkpoint(
+        // 1. Reverse/chained completion: child waits until parent commits too.
+        let cp_parent = checkpoint(&mut ids, &full, PAGE_TOKENS, None, pages(0..1), 1, StateSlotId(0));
+        assert_eq!(store.store(&cp_parent).unwrap(), StoreOutcome::Queued);
+        let parent_job_id = last_job_id(&log);
+        let cp_child = checkpoint(
             &mut ids,
             &full,
             2 * PAGE_TOKENS,
@@ -11645,12 +11804,92 @@ mod tests {
             1,
             StateSlotId(1),
         );
+        assert_eq!(store.store(&cp_child).unwrap(), StoreOutcome::Queued);
+        let child_job_id = last_job_id(&log);
+        assert_eq!(
+            store.pin_named_checkpoint("pending-chain", cp_child.key, None).unwrap(),
+            crate::NamedPinStatus::Pending
+        );
+
+        let child_path = store.index[&cp_child.key].location.path.clone();
+        fs::write(&child_path, store.index[&cp_child.key].location.header.encode().unwrap()).unwrap();
+        let child_len = store.index[&cp_child.key].location.header.length_with_row();
+        complete(
+            &log,
+            TransportEvent::Stored {
+                id: child_job_id,
+                result: Ok(child_len),
+                header: Some(Box::new(store.index[&cp_child.key].location.header.clone())),
+            },
+            &mut store,
+        );
+        // Parent is still outbound, so manifest must NOT exist yet.
+        assert!(!crate::named_pins::pin_manifest_path(&dir, "pending-chain").exists());
+        assert!(store.take_named_pin_outcomes().is_empty());
+
+        let parent_path = store.index[&cp_parent.key].location.path.clone();
+        fs::write(&parent_path, store.index[&cp_parent.key].location.header.encode().unwrap()).unwrap();
+        let parent_len = store.index[&cp_parent.key].location.header.length_with_row();
+        complete(
+            &log,
+            TransportEvent::Stored {
+                id: parent_job_id,
+                result: Ok(parent_len),
+                header: Some(Box::new(store.index[&cp_parent.key].location.header.clone())),
+            },
+            &mut store,
+        );
+        assert!(crate::named_pins::pin_manifest_path(&dir, "pending-chain").exists());
+        assert!(store.index[&cp_parent.key].pinned());
+        assert!(store.index[&cp_child.key].pinned());
+        let outcomes = store.take_named_pin_outcomes();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].result.is_ok());
+
+        // 2. Delete cancels pending pin so late completion never resurrects it.
+        let cp_del = checkpoint(
+            &mut ids,
+            &full,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..3),
+            1,
+            StateSlotId(2),
+        );
+        assert_eq!(store.store(&cp_del).unwrap(), StoreOutcome::Queued);
+        let del_job_id = last_job_id(&log);
+        assert_eq!(
+            store.pin_named_checkpoint("pending-del", cp_del.key, None).unwrap(),
+            crate::NamedPinStatus::Pending
+        );
+        assert!(!store.unpin_named_checkpoint("pending-del").unwrap());
+        let del_path = store.index[&cp_del.key].location.path.clone();
+        fs::write(&del_path, store.index[&cp_del.key].location.header.encode().unwrap()).unwrap();
+        let del_len = store.index[&cp_del.key].location.header.length_with_row();
+        complete(
+            &log,
+            TransportEvent::Stored {
+                id: del_job_id,
+                result: Ok(del_len),
+                header: Some(Box::new(store.index[&cp_del.key].location.header.clone())),
+            },
+            &mut store,
+        );
+        assert!(!crate::named_pins::pin_manifest_path(&dir, "pending-del").exists());
+        assert!(store.get_named_checkpoint("pending-del").is_none());
+        let del_outcomes = store.take_named_pin_outcomes();
+        assert_eq!(del_outcomes.len(), 1);
+        assert!(del_outcomes[0].result.is_err());
+
+        // 3. Failure publishes a terminal Err outcome and writes no manifest.
+        let mut full2 = PrefixHistory::new(IDENTITY);
+        let distinct_tokens: Vec<u32> = (0..PAGE_TOKENS as u32).map(|t| 10_000 + t).collect();
+        full2.append(&distinct_tokens, &[]).unwrap();
+        let cp_err = checkpoint(&mut ids, &full2, PAGE_TOKENS, None, pages(0..1), 1, StateSlotId(0));
         assert_eq!(store.store(&cp_err).unwrap(), StoreOutcome::Queued);
         let err_job_id = last_job_id(&log);
         assert_eq!(
-            store
-                .pin_named_checkpoint("pending-err", cp_err.key, None)
-                .unwrap(),
+            store.pin_named_checkpoint("pending-err", cp_err.key, None).unwrap(),
             crate::NamedPinStatus::Pending
         );
         complete(
@@ -11664,6 +11903,9 @@ mod tests {
         );
         assert!(!crate::named_pins::pin_manifest_path(&dir, "pending-err").exists());
         assert!(store.get_named_checkpoint("pending-err").is_none());
+        let err_outcomes = store.take_named_pin_outcomes();
+        assert_eq!(err_outcomes.len(), 1);
+        assert!(err_outcomes[0].result.is_err());
 
         drop(store);
         let _ = fs::remove_dir_all(dir);

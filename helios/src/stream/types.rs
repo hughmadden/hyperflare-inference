@@ -148,6 +148,10 @@ pub struct StreamConfig {
     pub dsml_spaced: bool,
     #[serde(default)]
     pub checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for StreamConfig {
@@ -165,6 +169,8 @@ impl Default for StreamConfig {
             cache_salt: None,
             dsml_spaced: true,
             checkpoint_id: None,
+            metadata: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -218,16 +224,35 @@ pub struct ResumeRequest {
     pub absorb: bool,
 }
 
+/// Per-channel committed text slice returned by `POST /v1/streams/{id}/resume`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFragment {
+    pub channel: Channel,
+    pub text: String,
+}
+
+/// One delivered input sequence entry and how many tokens it waited in queue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredSeq {
+    pub seq: u64,
+    pub waited_tokens: usize,
+}
+
 /// Completed turn summary returned by `POST /v1/streams/{id}/resume`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResumeResponse {
     pub stream_id: String,
     pub generation: u64,
     pub phase: StreamPhase,
+    pub stop_reason: String,
     pub committed_text: String,
+    pub fragments: Vec<StreamFragment>,
     pub committed_tokens: usize,
+    pub pre_input_tokens: usize,
+    pub consumed_tokens: usize,
     pub active_channel: Channel,
     pub delivered_inputs: usize,
+    pub delivered_seqs: Vec<DeliveredSeq>,
     pub tool_calls: Vec<CompletedToolCall>,
     pub rolled_back_tokens: usize,
     pub barge_in_pending: bool,
@@ -238,6 +263,8 @@ pub struct ResumeResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletedToolCall {
     pub index: usize,
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub arguments: String,
 }
@@ -306,6 +333,7 @@ pub enum EvaluateResponse {
     Evaluated {
         stream_id: String,
         generation: u64,
+        logprobs: Vec<f64>,
         probabilities: Vec<f64>,
         winner: usize,
         mass: f64,
@@ -331,6 +359,10 @@ pub struct StreamSummary {
     pub open_tool_group: bool,
     pub snapshots: Vec<String>,
     pub checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_token_ids: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 /// Producer-filtered telemetry envelope emitted by `GET /v1/streams/{id}/telemetry`.

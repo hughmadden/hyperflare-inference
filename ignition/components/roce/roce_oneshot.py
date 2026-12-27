@@ -1294,11 +1294,26 @@ class RoceOneshotAllReduce:
                 ring2_eligible = ring2_launcher is not None and self._can_use_ring2(
                     inp.dtype, nbytes
                 )
-                if self._uses_pipe(nbytes, ring2_eligible=ring2_eligible):
+                selected_cfg = getattr(prepared, "selected_config", None)
+                selected_algo = getattr(selected_cfg, "algorithm", None)
+                use_twoshot = (
+                    (
+                        selected_algo == "twoshot"
+                        and 0 < self.pipe_bytes
+                        and nbytes <= self.pipe_bytes
+                        and inp.dtype in getattr(prepared, "twoshot_launchers", {})
+                    )
+                    if selected_algo is not None and (
+                        selected_algo == "twoshot"
+                        or (selected_algo == "oneshot" and nbytes <= self.max_size)
+                    )
+                    else self._uses_pipe(nbytes, ring2_eligible=ring2_eligible)
+                )
+                if use_twoshot:
                     self._launch_twoshot(
                         inp, out, nbytes, prepared, capturing, addend=addend
                     )
-                elif ring2_eligible:
+                elif ring2_eligible and selected_algo != "oneshot":
                     self._order_stream(capturing)
                     src = inp
                     if inp.data_ptr() % PACK_BYTES != 0:

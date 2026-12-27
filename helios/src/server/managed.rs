@@ -190,7 +190,7 @@ pub(super) struct SignedQosIngress {
 }
 
 /// Per-listener signed QoS ingress state owned by [`HttpState`].
-pub(super) struct ManagedQos {
+pub(crate) struct ManagedQos {
     gate: Arc<Gate>,
     vip_slots: usize,
     allowed_targets: Arc<HashSet<String>>,
@@ -237,8 +237,12 @@ impl ManagedQos {
         self.gate.audience()
     }
 
-    pub(super) fn vip_slots(&self) -> usize {
+    pub(crate) fn vip_slots(&self) -> usize {
         self.vip_slots
+    }
+
+    pub(crate) fn in_transit_tracker(&self) -> crate::qos::signed::InTransitScopes {
+        self.gate.in_transit_tracker()
     }
 
     pub(super) fn allowed_targets(&self) -> &HashSet<String> {
@@ -416,8 +420,15 @@ pub(super) fn router(
         ))
         .route_layer(middleware::from_fn(only_exact_get_metrics));
 
-    let streams_allowlist = crate::stream::http::router(state.clone())
+    let streams_control = crate::stream::http::control_router(state.clone())
         .route_layer(middleware::from_fn_with_state(state.clone(), admit_control))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .route_layer(middleware::from_fn(
+            crate::stream::http::only_exact_managed_streams,
+        ));
+    // Generation routes enforce signed Ed25519 QoS admission inside their handlers
+    // instead of the control semaphore, matching POST /v1/chat/completions.
+    let streams_generation = crate::stream::http::generation_router(state.clone())
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route_layer(middleware::from_fn(
             crate::stream::http::only_exact_managed_streams,
@@ -426,7 +437,8 @@ pub(super) fn router(
     Router::new()
         .merge(models_only)
         .merge(chat_only)
-        .merge(streams_allowlist)
+        .merge(streams_control)
+        .merge(streams_generation)
         .merge(health_only)
         .merge(metrics_only)
         .method_not_allowed_fallback(unsupported_route)
@@ -564,7 +576,7 @@ impl UploadError {
     }
 }
 
-fn extract_proof_header(headers: &HeaderMap) -> std::result::Result<Vec<u8>, Response> {
+pub(crate) fn extract_proof_header(headers: &HeaderMap) -> std::result::Result<Vec<u8>, Response> {
     let mut values = headers.get_all(PROOF_HEADER).iter();
     let Some(first) = values.next() else {
         return Err(http::error(
@@ -591,7 +603,7 @@ fn extract_proof_header(headers: &HeaderMap) -> std::result::Result<Vec<u8>, Res
     Ok(bytes.to_vec())
 }
 
-fn validate_managed_headers(
+pub(crate) fn validate_managed_headers(
     headers: &HeaderMap,
     has_backend_api_key: bool,
 ) -> std::result::Result<Option<u64>, Response> {
@@ -731,6 +743,85 @@ fn denial_response(denial: Denial) -> Response {
         Denial::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     http::error(Protocol::Chat, status, denial)
+}
+
+pub(crate) async fn admit_signed_stream_request(
+    state: &Arc<HttpState>,
+    request: Request,
+    need_generation: bool,
+) -> std::result::Result<
+    (
+        Vec<u8>,
+        Option<(
+            crate::qos::Grant,
+            Arc<InTransitScopeGuard>,
+            Arc<tokio::sync::OwnedSemaphorePermit>,
+        )>,
+        crate::security::CallerOwner,
+        crate::cache::PrefixCacheWritePolicy,
+    ),
+    Response,
+> {
+    let cache_write_policy = http::parse_cache_control_write_policy(request.headers());
+    let Some(qos) = state.qos.as_ref() else {
+        let owner = crate::security::CallerOwner::from_headers(
+            request.headers(),
+            state.owner_header.as_ref(),
+        );
+        let bytes = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
+            .await
+            .map_err(|_| {
+                http::error(
+                    Protocol::Chat,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds limit",
+                )
+            })?;
+        return Ok((bytes.to_vec(), None, owner, cache_write_policy));
+    };
+
+    let proof = extract_proof_header(request.headers())?;
+    if let Err(denial) = qos.gate.preflight_header(&proof) {
+        return Err(denial_response(denial));
+    }
+    let declared_len = validate_managed_headers(request.headers(), state.api_key.is_some())?;
+    if need_generation
+        && let Err((status, message)) = check_signed_ingress_available(state)
+    {
+        return Err(http::error(Protocol::Chat, status, message));
+    }
+    let mut reservation = qos
+        .uploads
+        .try_acquire()
+        .map_err(UploadError::into_response)?;
+    let raw = read_bounded_body(
+        request.into_body(),
+        declared_len,
+        &qos.uploads,
+        &mut reservation,
+    )
+    .await
+    .map_err(UploadError::into_response)?;
+    if need_generation
+        && let Err((status, message)) = check_signed_ingress_available(state)
+    {
+        drop(reservation);
+        return Err(http::error(Protocol::Chat, status, message));
+    }
+    let (grant, in_transit_guard, raw) = verify_body(qos, proof, raw, reservation).await?;
+    let owner = crate::security::CallerOwner::from_signed_subject(&grant.scope.subject);
+    if !need_generation {
+        return Ok((raw, None, owner, cache_write_policy));
+    }
+    let permit = admit_verified_signed_generation(state, grant.vip())
+        .await
+        .map_err(|(status, message)| http::error(Protocol::Chat, status, message))?;
+    Ok((
+        raw,
+        Some((grant, in_transit_guard, permit)),
+        owner,
+        cache_write_policy,
+    ))
 }
 
 async fn verify_body(

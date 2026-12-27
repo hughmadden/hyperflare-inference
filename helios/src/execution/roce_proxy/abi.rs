@@ -198,9 +198,20 @@ pub const CTRL15_CREDIT: usize = 0x1500;
 
 // ABI 16 hub-and-spoke descriptor offsets in the unused tail of the 8 KiB control page.
 // Indexed as `[slot][peer]` with `slot in 0..ROCE_SLOTS` and `peer in 0..ROCE_MAX_PEERS`.
+// All CTRL16_* fields lie strictly outside the remote-writable credit MR (`0x1500..0x1600`).
 pub const CTRL16_PEER_OFFSET: usize = 0x1600;
 pub const CTRL16_PEER_NBYTES: usize = 0x1700;
 pub const CTRL16_HUB_RANK: usize = 0x1780;
+/// Sticky GPU-visible abort word (u64) set on fatal proxy errors or active-step watchdog timeout.
+pub const CTRL16_PROXY_ABORT: usize = 0x1788;
+
+/// Byte size of the remote-writable credit array registered via `credit_rkey`.
+/// Strictly excludes all local outbound ABI-16 descriptors (`0x1600..0x2000`).
+#[inline]
+pub const fn credit_array_bytes(seq_abi: RoceSeqAbi) -> u64 {
+    (ROCE_MAX_PEERS as u64) * (seq_abi.flag_bytes() as u64)
+        + ((ROCE_MAX_RAILS - 1) as u64) * ROCE_FLAG_STRIDE
+}
 
 // Start-of-op credit phase masks.
 pub const CREDIT_RS: u32 = 1;
@@ -301,7 +312,9 @@ const _: () = assert!(
         && CTRL16_PEER_NBYTES % 4 == 0
         && CTRL16_PEER_NBYTES + ROCE_SLOTS * ROCE_MAX_PEERS * 4 <= CTRL16_HUB_RANK
         && CTRL16_HUB_RANK % 4 == 0
-        && (CTRL16_HUB_RANK as u64) + 4 <= ROCE_CTRL_BYTES_V15
+        && CTRL16_HUB_RANK + 4 <= CTRL16_PROXY_ABORT
+        && CTRL16_PROXY_ABORT % 8 == 0
+        && (CTRL16_PROXY_ABORT as u64) + 8 <= ROCE_CTRL_BYTES_V15
 );
 const _: () = assert!((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1)) == 0);
 const _: () = assert!(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS);

@@ -25,16 +25,29 @@ use crate::{
     stream::{
         safety::{DsmlStreamEvent, StreamDsmlParser, StreamUtf8Decoder},
         types::{
-            Channel, CheckpointRecord, CheckpointSaveRequest, CommitParityMode,
-            CompletedToolCall, Delivery, ForkRequest, StreamConfig, StreamInputRequest,
-            StreamPhase, StreamSnapshot, StreamSummary, TelemetryEvent, TelemetryEventKind,
-            UnfedCounts, validate_opaque_id, validate_stream_id,
+            Channel, ChannelSampling, CheckpointRecord, CheckpointSaveRequest, CommitParityMode,
+            CompletedToolCall, Delivery, ForkRequest, StreamConfig, StreamFragment,
+            StreamInputRequest, StreamPhase, StreamSnapshot, StreamSummary, TelemetryEvent,
+            TelemetryEventKind, UnfedCounts, validate_opaque_id, validate_stream_id,
         },
     },
 };
 
 /// Default broadcast channel buffer size for per-stream telemetry taps.
 pub const TELEMETRY_CHANNEL_CAPACITY: usize = 256;
+/// Bounded resource caps protecting host memory across concurrent callers.
+pub const MAX_STREAMS_PER_OWNER: usize = 64;
+pub const MAX_TOTAL_STREAMS: usize = 512;
+pub const MAX_INBOX_PER_STREAM: usize = 128;
+pub const MAX_SNAPSHOTS_PER_STREAM: usize = 32;
+pub const MAX_CHECKPOINTS_PER_OWNER: usize = 64;
+
+/// Deterministic ASCII pin ID uniquely scoping `(owner_id, checkpoint_id)` in Selene L3.
+pub fn namespaced_pin_id(owner_id: &str, checkpoint_id: &str) -> String {
+    let owner_hash = sha256_hex(owner_id.as_bytes());
+    let cp_hash = sha256_hex(checkpoint_id.as_bytes());
+    format!("o{}-{}", &owner_hash[..16], &cp_hash[..24])
+}
 
 /// Typed errors emitted by `StreamState` and `StreamManager`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,6 +239,7 @@ pub struct SpeculativeAcceptOutcome {
     pub action: SpeculativeCommitAction,
     pub accepted_tokens: usize,
     pub committed_text_delta: String,
+    pub fragments: Vec<StreamFragment>,
     pub active_channel: Channel,
     pub boundary_hit: Option<String>,
     pub disallowed_channel_hit: bool,
@@ -240,6 +254,10 @@ struct StoredSnapshot {
     committed_text: String,
     turn_deltas: Vec<TurnDelta>,
     active_channel: Channel,
+    allow_channels: Option<HashSet<Channel>>,
+    utf8_decoder: StreamUtf8Decoder,
+    marker_tail: String,
+    dsml_parser: StreamDsmlParser,
 }
 
 /// Mutable per-stream state protected by a single mutex lock so zero-unfed
@@ -343,8 +361,12 @@ impl StreamState {
         }
     }
 
-    /// Full summary view of this stream.
+    /// Full summary view of this stream (with optional transcript and raw token IDs).
     pub fn summary(&self) -> StreamSummary {
+        self.summary_with_transcript(false)
+    }
+
+    pub fn summary_with_transcript(&self, include_transcript: bool) -> StreamSummary {
         let mut snapshots: Vec<String> = self.snapshots.keys().cloned().collect();
         snapshots.sort();
         StreamSummary {
@@ -360,7 +382,46 @@ impl StreamState {
             open_tool_group: self.dsml_parser.in_tool_group(),
             snapshots,
             checkpoint_id: self.checkpoint_id.clone(),
+            committed_token_ids: include_transcript.then(|| {
+                let mut all = self.immutable_system_prefix.system_tokens.clone();
+                all.extend_from_slice(&self.committed_tokens);
+                all
+            }),
+            transcript: include_transcript.then(|| self.committed_text.clone()),
         }
+    }
+
+    /// Active channel's configured sampling override, if any.
+    pub fn active_channel_sampling(&self) -> Option<&ChannelSampling> {
+        self.config
+            .channels
+            .iter()
+            .find(|c| c.channel == self.active_channel)
+            .and_then(|c| c.sampling.as_ref())
+    }
+
+    /// Validate generation BEFORE subscribing to the broadcast channel.
+    pub fn subscribe_telemetry_for_generation(
+        &self,
+        requested_generation: Option<u64>,
+    ) -> std::result::Result<(broadcast::Receiver<TelemetryEvent>, u64), StreamError> {
+        if self.phase == StreamPhase::Closed {
+            return Err(StreamError::NotFound(format!("stream {:?} is closed", self.id)));
+        }
+        let target_gen = requested_generation.unwrap_or(self.generation);
+        if target_gen != self.generation {
+            return Err(StreamError::Conflict(format!(
+                "requested telemetry generation {target_gen} does not match active generation {}",
+                self.generation
+            )));
+        }
+        Ok((self.telemetry_tx.subscribe(), target_gen))
+    }
+
+    /// Close all existing telemetry subscribers by replacing the sender.
+    pub fn close_telemetry(&mut self) {
+        let (tx, _) = broadcast::channel(1);
+        self.telemetry_tx = tx;
     }
 
     /// Subscribe to this stream's producer-filtered telemetry broadcast channel.
@@ -385,16 +446,44 @@ impl StreamState {
         let _ = self.telemetry_tx.send(event);
     }
 
+    fn insert_priority_input(&mut self, item: QueuedInput) -> bool {
+        if item.delivery == Delivery::Now {
+            let insert_at = self
+                .inbox
+                .iter()
+                .position(|existing| existing.delivery != Delivery::Now)
+                .unwrap_or(self.inbox.len());
+            let preempted = insert_at < self.inbox.len();
+            self.inbox.insert(insert_at, item);
+            if self.feeding.is_some() {
+                self.barge_in_pending = true;
+            }
+            preempted
+        } else {
+            self.inbox.push_back(item);
+            false
+        }
+    }
+
     /// Enqueue one caller input honoring priority delivery, barge-in latching,
-    /// non-blocking parallel tool-result hold, and FIFO parked images.
+    /// non-blocking parallel tool-result hold, inbox bounds, and FIFO parked images.
     pub fn enqueue_input(
         &mut self,
         req: StreamInputRequest,
     ) -> std::result::Result<EnqueueOutcome, StreamError> {
+        if self.phase == StreamPhase::Closed {
+            return Err(StreamError::Conflict(format!("stream {:?} is closed", self.id)));
+        }
         if !matches!(req.role.as_str(), "user" | "tool" | "system_delta") {
             return Err(StreamError::InvalidArgument(format!(
                 "unsupported input role {:?}",
                 req.role
+            )));
+        }
+        if self.inbox.len() + self.held_tools.len() >= MAX_INBOX_PER_STREAM {
+            return Err(StreamError::Conflict(format!(
+                "stream {:?} inbox limit ({MAX_INBOX_PER_STREAM}) reached",
+                self.id
             )));
         }
         let seq = self.next_input_seq;
@@ -427,22 +516,7 @@ impl StreamState {
             }
         }
 
-        let mut preempted = false;
-        if item.delivery == Delivery::Now {
-            // Insert after existing `Now` items and strictly ahead of `Boundary`/`Pause`.
-            let insert_at = self
-                .inbox
-                .iter()
-                .position(|existing| existing.delivery != Delivery::Now)
-                .unwrap_or(self.inbox.len());
-            preempted = insert_at < self.inbox.len();
-            self.inbox.insert(insert_at, item);
-            if self.feeding.is_some() {
-                self.barge_in_pending = true;
-            }
-        } else {
-            self.inbox.push_back(item);
-        }
+        let preempted = self.insert_priority_input(item);
         Ok(EnqueueOutcome::Queued { seq, preempted })
     }
 
@@ -458,6 +532,62 @@ impl StreamState {
             ordered.push(img);
         }
         Ok(ordered)
+    }
+
+    /// Non-mutating snapshot of inbox inputs eligible for delivery at the current phase.
+    pub fn peek_eligible_inputs(&self, allow_pause: bool) -> Vec<QueuedInput> {
+        self.inbox
+            .iter()
+            .filter(|item| match item.delivery {
+                Delivery::Now | Delivery::Boundary => true,
+                Delivery::Pause => allow_pause,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Transactionally commit previously staged delivered inputs and their rendered tokens
+    /// into canonical stream history strictly AFTER worker execution succeeded.
+    pub fn commit_delivered_inputs(&mut self, seqs: &[u64], rendered_input_tokens: &[u32]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let seq_set: HashSet<u64> = seqs.iter().copied().collect();
+        let mut remaining = VecDeque::with_capacity(self.inbox.len());
+        let mut delivered = Vec::new();
+        while let Some(item) = self.inbox.pop_front() {
+            if seq_set.contains(&item.seq) {
+                delivered.push(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        self.inbox = remaining;
+        for item in delivered {
+            if let Some(allowed) = item.allow_channels {
+                self.allow_channels = Some(allowed.into_iter().collect());
+            }
+            let seq = item.seq;
+            let delivery = item.delivery;
+            if delivery == Delivery::Pause && !item.images.is_empty() {
+                self.parked_images.retain(|img| img.input_seq != seq);
+            }
+            self.turn_deltas.push(TurnDelta {
+                seq,
+                role: item.role,
+                text: item.text,
+                delivery,
+                tool_call_id: item.tool_call_id,
+                images: item.images,
+                absorb: item.absorb,
+            });
+            self.emit_telemetry(TelemetryEventKind::InputDelivered {
+                input_seq: seq,
+                delivery,
+            });
+        }
+        self.committed_tokens.extend_from_slice(rendered_input_tokens);
+        self.barge_in_pending = false;
     }
 
     /// Drain all queued inputs ready to feed in strict priority order while leaving
@@ -496,11 +626,12 @@ impl StreamState {
 
     /// Accept one proposed speculative token block:
     /// 1. Materialize text via the persistent incremental UTF-8 decoder FIRST.
-    /// 2. Evaluate channel marker switches, `allow_channels` mask, boundary delimiters,
-    ///    and `barge_in_pending` on materialized text BEFORE committing tokens.
+    /// 2. Scan incrementally within and across token pieces for channel markers,
+    ///    `allow_channels` masks, boundary delimiters, and mid-burst barge-in.
     /// 3. Apply [`decide_stream_commit`] (Stage 1a `Rollback` / `WidthOneParity` / Stage 1b).
-    /// 4. Feed only accepted text into [`StreamDsmlParser`], flushing `held_tools` on `GroupClose`.
-    /// 5. Emit telemetry strictly for accepted tokens (never unaccepted speculative tokens).
+    /// 4. Parse accepted text via DSML FIRST (before mutating committed history/telemetry),
+    ///    releasing `held_tools` through the priority queue on `GroupClose`.
+    /// 5. Emit `ChannelChanged` and `TokenCommitted` interleaved in exact committed order.
     pub fn accept_speculative_block(
         &mut self,
         proposed: &[(u32, Vec<u8>)],
@@ -511,51 +642,59 @@ impl StreamState {
         let proposed_len = proposed.len();
         let mut accepted = 0usize;
         let mut committed_text_delta = String::new();
-        let mut accepted_entries: Vec<(u32, String, Channel)> = Vec::new();
+        // Track `(token_id, text_piece, channel_after, transitions_on_this_token)`.
+        let mut accepted_entries: Vec<(u32, String, Channel, Vec<(Channel, Channel)>)> =
+            Vec::new();
         let mut boundary_hit: Option<String> = None;
         let mut disallowed_channel_hit = false;
 
         let mut trial_decoder = self.utf8_decoder.clone();
         let mut trial_channel = self.active_channel;
         let mut trial_tail = self.marker_tail.clone();
-        let mut channel_transitions: Vec<(Channel, Channel)> = Vec::new();
+        let mut trial_tail_after_boundary = self.marker_tail.clone();
 
         for (idx, (token_id, raw_bytes)) in proposed.iter().enumerate() {
             if self.config.commit_mode == CommitParityMode::WidthOneParity && idx >= 1 {
                 break;
             }
-            if self.barge_in_pending {
+            if self.barge_in_pending && accepted > 0 {
                 break;
             }
             let text_piece = trial_decoder.push_bytes(raw_bytes);
+            let mut token_transitions: Vec<(Channel, Channel)> = Vec::new();
+            let mut blocked_in_piece = false;
+
             if !text_piece.is_empty() {
-                trial_tail.push_str(&text_piece);
-                // Detect caller-configured channel marker transitions before committing this token.
-                let mut next_channel = trial_channel;
-                for cfg in &self.config.channels {
-                    if !cfg.open_marker.is_empty() && trial_tail.ends_with(&cfg.open_marker) {
-                        next_channel = cfg.channel;
-                        break;
+                // Evaluate markers char-by-char so a single token piece like `<ch1>secret`
+                // cannot bypass a disallowed channel mask.
+                for ch in text_piece.chars() {
+                    trial_tail.push(ch);
+                    let mut next_channel = trial_channel;
+                    for cfg in &self.config.channels {
+                        if !cfg.open_marker.is_empty() && trial_tail.ends_with(&cfg.open_marker) {
+                            next_channel = cfg.channel;
+                            break;
+                        }
+                        if !cfg.close_marker.is_empty()
+                            && trial_channel == cfg.channel
+                            && trial_tail.ends_with(&cfg.close_marker)
+                        {
+                            next_channel = Channel(0);
+                            break;
+                        }
                     }
-                    if !cfg.close_marker.is_empty()
-                        && trial_channel == cfg.channel
-                        && trial_tail.ends_with(&cfg.close_marker)
-                    {
-                        next_channel = Channel(0);
-                        break;
+                    if next_channel != trial_channel {
+                        if self
+                            .allow_channels
+                            .as_ref()
+                            .is_some_and(|allowed| !allowed.contains(&next_channel))
+                        {
+                            blocked_in_piece = true;
+                            break;
+                        }
+                        token_transitions.push((trial_channel, next_channel));
+                        trial_channel = next_channel;
                     }
-                }
-                if next_channel != trial_channel {
-                    if self
-                        .allow_channels
-                        .as_ref()
-                        .is_some_and(|allowed| !allowed.contains(&next_channel))
-                    {
-                        disallowed_channel_hit = true;
-                        break;
-                    }
-                    channel_transitions.push((trial_channel, next_channel));
-                    trial_channel = next_channel;
                 }
                 if trial_tail.len() > 256 {
                     let mut trim = trial_tail.len() - 256;
@@ -564,12 +703,14 @@ impl StreamState {
                     }
                     trial_tail.drain(..trim);
                 }
+                trial_tail_after_boundary.push_str(&text_piece);
             }
 
-            if self
-                .allow_channels
-                .as_ref()
-                .is_some_and(|allowed| !allowed.contains(&trial_channel))
+            if blocked_in_piece
+                || self
+                    .allow_channels
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&trial_channel))
             {
                 disallowed_channel_hit = true;
                 break;
@@ -577,14 +718,24 @@ impl StreamState {
 
             accepted += 1;
             committed_text_delta.push_str(&text_piece);
-            accepted_entries.push((*token_id, text_piece.clone(), trial_channel));
+            accepted_entries.push((*token_id, text_piece.clone(), trial_channel, token_transitions));
 
             if !text_piece.is_empty() {
+                // Check multi-char boundary delimiters across token boundaries via trial_tail_after_boundary.
                 for delim in &self.config.boundary_delimiters {
-                    if !delim.is_empty() && text_piece.contains(delim) {
+                    if !delim.is_empty() && trial_tail_after_boundary.ends_with(delim)
+                        || (!delim.is_empty() && text_piece.contains(delim))
+                    {
                         boundary_hit = Some(delim.clone());
                         break;
                     }
+                }
+                if trial_tail_after_boundary.len() > 256 {
+                    let mut trim = trial_tail_after_boundary.len() - 256;
+                    while !trial_tail_after_boundary.is_char_boundary(trim) {
+                        trim += 1;
+                    }
+                    trial_tail_after_boundary.drain(..trim);
                 }
                 if boundary_hit.is_some() {
                     break;
@@ -609,15 +760,26 @@ impl StreamState {
         if keep < accepted {
             accepted_entries.truncate(keep);
             accepted = keep;
-            committed_text_delta = accepted_entries.iter().map(|(_, s, _)| s.as_str()).collect();
+            committed_text_delta = accepted_entries
+                .iter()
+                .map(|(_, s, _, _)| s.as_str())
+                .collect();
         }
 
-        // Advance persistent UTF-8 decoder strictly on accepted bytes (never rolled-back tokens).
+        // Run DSML parsing on a cloned parser FIRST so parser failure leaves state untouched.
+        let mut trial_dsml = self.dsml_parser.clone();
+        let dsml_events = if !committed_text_delta.is_empty() {
+            trial_dsml
+                .push_text(&committed_text_delta)
+                .map_err(|err| StreamError::Internal(err.to_string()))?
+        } else {
+            Vec::new()
+        };
+
+        // Commit token IDs, decoder, text, fragments, and telemetry atomically in token order.
         let mut final_text = String::new();
-        for (token_id, _) in &proposed[..accepted] {
+        for (token_id, raw_bytes) in &proposed[..accepted] {
             self.committed_tokens.push(*token_id);
-        }
-        for (_, raw_bytes) in &proposed[..accepted] {
             final_text.push_str(&self.utf8_decoder.push_bytes(raw_bytes));
         }
         if final_text.len() >= committed_text_delta.len() {
@@ -633,15 +795,26 @@ impl StreamState {
             self.marker_tail.drain(..trim);
         }
 
-        for (from, to) in channel_transitions {
-            if self.active_channel != to {
-                self.active_channel = to;
-                self.emit_telemetry(TelemetryEventKind::ChannelChanged { from, to });
+        let mut fragments: Vec<StreamFragment> = Vec::new();
+        for (token_id, text, channel, transitions) in accepted_entries {
+            for (from, to) in transitions {
+                if self.active_channel != to {
+                    self.active_channel = to;
+                    self.emit_telemetry(TelemetryEventKind::ChannelChanged { from, to });
+                }
             }
-        }
-
-        // Emit token-committed telemetry strictly for accepted tokens.
-        for (token_id, text, channel) in accepted_entries {
+            if !text.is_empty() {
+                if let Some(last) = fragments.last_mut()
+                    && last.channel == channel
+                {
+                    last.text.push_str(&text);
+                } else {
+                    fragments.push(StreamFragment {
+                        channel,
+                        text: text.clone(),
+                    });
+                }
+            }
             self.emit_telemetry(TelemetryEventKind::TokenCommitted {
                 token_id,
                 text,
@@ -667,52 +840,49 @@ impl StreamState {
             });
         }
 
-        // Parse accepted text through DSML and release held parallel tool results on GroupClose.
+        // Install validated DSML parser state and release held tool results through priority queue.
+        self.dsml_parser = trial_dsml;
         let mut completed_calls = Vec::new();
         let mut tool_group_closed = false;
         let mut released_tools = 0usize;
-        if !committed_text_delta.is_empty() {
-            let dsml_events = self
-                .dsml_parser
-                .push_text(&committed_text_delta)
-                .map_err(|err| StreamError::Internal(err.to_string()))?;
-            for ev in dsml_events {
-                match ev {
-                    DsmlStreamEvent::GroupOpen => {
-                        self.emit_telemetry(TelemetryEventKind::ToolGroupOpen);
-                    }
-                    DsmlStreamEvent::CallOpen { index, name } => {
-                        self.emit_telemetry(TelemetryEventKind::ToolCallOpen { index, name });
-                    }
-                    DsmlStreamEvent::CallClose {
+        for ev in dsml_events {
+            match ev {
+                DsmlStreamEvent::GroupOpen => {
+                    self.emit_telemetry(TelemetryEventKind::ToolGroupOpen);
+                }
+                DsmlStreamEvent::CallOpen { index, name } => {
+                    self.emit_telemetry(TelemetryEventKind::ToolCallOpen { index, name });
+                }
+                DsmlStreamEvent::CallClose {
+                    index,
+                    name,
+                    arguments,
+                } => {
+                    let call_id = format!("call_{index}");
+                    self.emit_telemetry(TelemetryEventKind::ToolCallClose {
                         index,
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    });
+                    completed_calls.push(CompletedToolCall {
+                        index,
+                        id: call_id,
                         name,
                         arguments,
-                    } => {
-                        self.emit_telemetry(TelemetryEventKind::ToolCallClose {
-                            index,
-                            name: name.clone(),
-                            arguments: arguments.clone(),
-                        });
-                        completed_calls.push(CompletedToolCall {
-                            index,
-                            name,
-                            arguments,
-                        });
-                    }
-                    DsmlStreamEvent::GroupClose { call_count } => {
-                        tool_group_closed = true;
-                        self.emit_telemetry(TelemetryEventKind::ToolGroupClose { call_count });
-                        let held = std::mem::take(&mut self.held_tools);
-                        released_tools = held.len();
-                        for tool_item in held {
-                            self.inbox.push_back(tool_item);
-                        }
-                    }
-                    DsmlStreamEvent::Reasoning(_)
-                    | DsmlStreamEvent::Content(_)
-                    | DsmlStreamEvent::CallArguments { .. } => {}
+                    });
                 }
+                DsmlStreamEvent::GroupClose { call_count } => {
+                    tool_group_closed = true;
+                    self.emit_telemetry(TelemetryEventKind::ToolGroupClose { call_count });
+                    let held = std::mem::take(&mut self.held_tools);
+                    released_tools = held.len();
+                    for tool_item in held {
+                        self.insert_priority_input(tool_item);
+                    }
+                }
+                DsmlStreamEvent::Reasoning(_)
+                | DsmlStreamEvent::Content(_)
+                | DsmlStreamEvent::CallArguments { .. } => {}
             }
         }
 
@@ -720,6 +890,7 @@ impl StreamState {
             action,
             accepted_tokens: accepted,
             committed_text_delta,
+            fragments,
             active_channel: self.active_channel,
             boundary_hit,
             disallowed_channel_hit,
@@ -729,9 +900,18 @@ impl StreamState {
         })
     }
 
-    /// Save an in-memory snapshot of committed state.
+    /// Save an in-memory snapshot of complete committed state (including decoder, marker, and DSML state).
     pub fn save_snapshot(&mut self, snapshot_id: String) -> std::result::Result<StreamSnapshot, StreamError> {
         validate_opaque_id(&snapshot_id, "snapshot").map_err(StreamError::InvalidArgument)?;
+        if self.feeding.is_some() {
+            return Err(StreamError::Conflict("cannot snapshot while stream is actively generating".into()));
+        }
+        if !self.snapshots.contains_key(&snapshot_id) && self.snapshots.len() >= MAX_SNAPSHOTS_PER_STREAM {
+            return Err(StreamError::Conflict(format!(
+                "stream {:?} snapshot limit ({MAX_SNAPSHOTS_PER_STREAM}) reached",
+                self.id
+            )));
+        }
         let meta = StreamSnapshot {
             snapshot_id: snapshot_id.clone(),
             stream_id: self.id.clone(),
@@ -749,13 +929,20 @@ impl StreamState {
                 committed_text: self.committed_text.clone(),
                 turn_deltas: self.turn_deltas.clone(),
                 active_channel: self.active_channel,
+                allow_channels: self.allow_channels.clone(),
+                utf8_decoder: self.utf8_decoder.clone(),
+                marker_tail: self.marker_tail.clone(),
+                dsml_parser: self.dsml_parser.clone(),
             },
         );
         Ok(meta)
     }
 
-    /// Restore committed state from a previously created in-memory snapshot.
+    /// Restore complete committed state (decoder, marker, and DSML parser) from a snapshot.
     pub fn restore_snapshot(&mut self, snapshot_id: &str) -> std::result::Result<StreamSnapshot, StreamError> {
+        if self.feeding.is_some() {
+            return Err(StreamError::Conflict("cannot restore snapshot while stream is actively generating".into()));
+        }
         let Some(snap) = self.snapshots.get(snapshot_id) else {
             return Err(StreamError::NotFound(format!(
                 "snapshot {snapshot_id:?} not found"
@@ -765,8 +952,10 @@ impl StreamState {
         self.committed_text = snap.committed_text.clone();
         self.turn_deltas = snap.turn_deltas.clone();
         self.active_channel = snap.active_channel;
-        self.utf8_decoder = StreamUtf8Decoder::new();
-        self.marker_tail.clear();
+        self.allow_channels = snap.allow_channels.clone();
+        self.utf8_decoder = snap.utf8_decoder.clone();
+        self.marker_tail = snap.marker_tail.clone();
+        self.dsml_parser = snap.dsml_parser.clone();
         self.barge_in_pending = false;
         Ok(snap.meta.clone())
     }
@@ -785,10 +974,24 @@ impl StreamState {
     }
 }
 
-/// Thread-safe registry of generic streams and durable named L3 checkpoint manifests.
+struct StoredCheckpoint {
+    owner_id: String,
+    pin_id: String,
+    committed_tokens: Vec<u32>,
+    committed_text: String,
+    record: CheckpointRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CheckpointKey {
+    owner_id: String,
+    checkpoint_id: String,
+}
+
+/// Thread-safe registry of generic streams and owner-namespaced durable L3 checkpoints.
 pub struct StreamManager {
     streams: RwLock<HashMap<String, Arc<Mutex<StreamState>>>>,
-    checkpoints: RwLock<HashMap<String, CheckpointRecord>>,
+    checkpoints: RwLock<HashMap<CheckpointKey, StoredCheckpoint>>,
     next_id: AtomicU64,
     next_generation: AtomicU64,
     checkpoint_dir: Option<PathBuf>,
@@ -801,9 +1004,7 @@ impl Default for StreamManager {
 }
 
 impl StreamManager {
-    /// Construct a `StreamManager`. When `checkpoint_dir` is `Some(path)`, durable
-    /// named checkpoint manifests are persisted under `<path>/named_pins/` reusing
-    /// Selene's existing `--prefix-cache-disk` directory.
+    /// Construct a `StreamManager` backed by Selene's `--prefix-cache-disk` directory when enabled.
     pub fn new(checkpoint_dir: Option<PathBuf>) -> Self {
         let mut checkpoints = HashMap::new();
         if let Some(dir) = checkpoint_dir.as_deref()
@@ -814,6 +1015,20 @@ impl StreamManager {
                     .metadata_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok());
+                let Some(owner_id) = meta
+                    .as_ref()
+                    .and_then(|m| m.get("owner_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let checkpoint_id = meta
+                    .as_ref()
+                    .and_then(|m| m.get("checkpoint_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| pin.id.clone());
                 let prefix_sha256 = meta
                     .as_ref()
                     .and_then(|m| m.get("prefix_sha256"))
@@ -837,23 +1052,46 @@ impl StreamManager {
                     .and_then(|m| m.get("system_prompt_len"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0) as usize;
-                let caller_meta = meta
+                let committed_tokens: Vec<u32> = meta
                     .as_ref()
-                    .and_then(|m| m.get("metadata"))
-                    .cloned();
+                    .and_then(|m| m.get("committed_tokens"))
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let committed_text = meta
+                    .as_ref()
+                    .and_then(|m| m.get("committed_text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let caller_meta = meta.as_ref().and_then(|m| m.get("metadata")).cloned();
+                let key = CheckpointKey {
+                    owner_id: owner_id.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                };
                 checkpoints.insert(
-                    pin.id.clone(),
-                    CheckpointRecord {
-                        checkpoint_id: pin.id,
-                        prefix_sha256,
-                        consumed_tokens: pin.key.consumed_tokens,
-                        digest_hex: hex_lower(&pin.key.digest),
-                        model_id,
-                        template_sha256,
-                        system_prompt_len,
-                        created_unix_ms: pin.created_unix_ms,
-                        persisted_on_disk: true,
-                        metadata: caller_meta,
+                    key,
+                    StoredCheckpoint {
+                        owner_id,
+                        pin_id: pin.id,
+                        committed_tokens,
+                        committed_text,
+                        record: CheckpointRecord {
+                            checkpoint_id,
+                            prefix_sha256,
+                            consumed_tokens: pin.key.consumed_tokens,
+                            digest_hex: hex_lower(&pin.key.digest),
+                            model_id,
+                            template_sha256,
+                            system_prompt_len,
+                            created_unix_ms: pin.created_unix_ms,
+                            persisted_on_disk: true,
+                            metadata: caller_meta,
+                        },
                     },
                 );
             }
@@ -872,8 +1110,6 @@ impl StreamManager {
     }
 
     /// Returns `true` when any non-`Batch` stream is actively running or has queued input.
-    /// `Class::Batch` streams are explicitly excluded so background batch work never
-    /// reports as foreground priority work.
     pub fn has_priority_work(&self) -> bool {
         let streams = self.streams.read().unwrap_or_else(|e| e.into_inner());
         streams.values().any(|arc| {
@@ -890,15 +1126,52 @@ impl StreamManager {
         config: StreamConfig,
         system_tokens: Vec<u32>,
     ) -> std::result::Result<StreamSummary, StreamError> {
-        if let Some(cp_id) = config.checkpoint_id.as_deref() {
+        self.create_stream_with_expected(owner_id, requested_id, config, system_tokens, None, None)
+    }
+
+    pub fn create_stream_with_expected(
+        &self,
+        owner_id: String,
+        requested_id: Option<String>,
+        config: StreamConfig,
+        system_tokens: Vec<u32>,
+        expected_model_id: Option<&str>,
+        expected_template_sha256: Option<&str>,
+    ) -> std::result::Result<StreamSummary, StreamError> {
+        let restored = if let Some(cp_id) = config.checkpoint_id.as_deref() {
             validate_opaque_id(cp_id, "checkpoint").map_err(StreamError::InvalidArgument)?;
+            let key = CheckpointKey {
+                owner_id: owner_id.clone(),
+                checkpoint_id: cp_id.to_owned(),
+            };
             let checkpoints = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
-            if !checkpoints.contains_key(cp_id) {
-                return Err(StreamError::NotFound(format!(
-                    "checkpoint {cp_id:?} not found"
+            let entry = checkpoints.get(&key).ok_or_else(|| {
+                StreamError::NotFound(format!("checkpoint {cp_id:?} not found"))
+            })?;
+            if let Some(model) = expected_model_id
+                && !entry.record.model_id.is_empty()
+                && entry.record.model_id != model
+            {
+                return Err(StreamError::Conflict(format!(
+                    "checkpoint {cp_id:?} targets model {:?}, not {model:?}",
+                    entry.record.model_id
                 )));
             }
-        }
+            if let Some(tpl) = expected_template_sha256
+                && !entry.record.template_sha256.is_empty()
+                && entry.record.template_sha256 != tpl
+            {
+                return Err(StreamError::Conflict(format!(
+                    "checkpoint {cp_id:?} template fingerprint mismatch"
+                )));
+            }
+            Some((
+                entry.committed_tokens.clone(),
+                entry.committed_text.clone(),
+            ))
+        } else {
+            None
+        };
         let id = match requested_id {
             Some(id) => {
                 validate_stream_id(&id).map_err(StreamError::InvalidArgument)?;
@@ -906,13 +1179,31 @@ impl StreamManager {
             }
             None => format!("strm-{}", self.next_id.fetch_add(1, Ordering::Relaxed)),
         };
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let state = StreamState::new(id.clone(), owner_id, generation, config, system_tokens);
-        let summary = state.summary();
         let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
         if streams.contains_key(&id) {
             return Err(StreamError::Conflict(format!("stream {id:?} already exists")));
         }
+        if streams.len() >= MAX_TOTAL_STREAMS {
+            return Err(StreamError::Conflict(format!(
+                "global stream limit ({MAX_TOTAL_STREAMS}) reached"
+            )));
+        }
+        let owner_count = streams
+            .values()
+            .filter(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).owner_id == owner_id)
+            .count();
+        if owner_count >= MAX_STREAMS_PER_OWNER {
+            return Err(StreamError::Conflict(format!(
+                "per-owner stream limit ({MAX_STREAMS_PER_OWNER}) reached"
+            )));
+        }
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let mut state = StreamState::new(id.clone(), owner_id, generation, config, system_tokens);
+        if let Some((tokens, text)) = restored {
+            state.committed_tokens = tokens;
+            state.committed_text = text;
+        }
+        let summary = state.summary();
         streams.insert(id, Arc::new(Mutex::new(state)));
         Ok(summary)
     }
@@ -959,21 +1250,29 @@ impl StreamManager {
         out
     }
 
+    /// Atomically authorize ownership, mark closed, retire telemetry, and remove the stream
+    /// under one write lock so concurrent delete/recreate cannot drop another owner's stream.
     pub fn delete_stream(&self, id: &str, owner_id: &str) -> std::result::Result<(), StreamError> {
-        let handle = self.get_stream_handle(id, owner_id)?;
-        {
-            let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
-            st.phase = StreamPhase::Closed;
+        validate_stream_id(id).map_err(StreamError::InvalidArgument)?;
+        let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
+        let Some(arc) = streams.get(id).cloned() else {
+            return Err(StreamError::NotFound(format!("stream {id:?} not found")));
+        };
+        let mut st = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if st.owner_id != owner_id {
+            return Err(StreamError::Forbidden(format!(
+                "stream {id:?} is owned by another caller"
+            )));
         }
-        self.streams
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        st.phase = StreamPhase::Closed;
+        st.close_telemetry();
+        drop(st);
+        streams.remove(id);
         Ok(())
     }
 
     /// Atomically fork a stream strictly when all five unfed-input counters are zero
-    /// under one lock. Preserves `immutable_system_prefix` and increments `generation`.
+    /// under one lock. Preserves `immutable_system_prefix`, decoder, marker, and DSML state.
     pub fn fork_stream(
         &self,
         parent_id: &str,
@@ -993,6 +1292,20 @@ impl StreamManager {
         if streams.contains_key(&child_id) {
             return Err(StreamError::Conflict(format!(
                 "stream {child_id:?} already exists"
+            )));
+        }
+        if streams.len() >= MAX_TOTAL_STREAMS {
+            return Err(StreamError::Conflict(format!(
+                "global stream limit ({MAX_TOTAL_STREAMS}) reached"
+            )));
+        }
+        let owner_count = streams
+            .values()
+            .filter(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).owner_id == owner_id)
+            .count();
+        if owner_count >= MAX_STREAMS_PER_OWNER {
+            return Err(StreamError::Conflict(format!(
+                "per-owner stream limit ({MAX_STREAMS_PER_OWNER}) reached"
             )));
         }
 
@@ -1020,6 +1333,9 @@ impl StreamManager {
         child.turn_deltas = parent.turn_deltas.clone();
         child.active_channel = parent.active_channel;
         child.allow_channels = parent.allow_channels.clone();
+        child.utf8_decoder = parent.utf8_decoder.clone();
+        child.marker_tail = parent.marker_tail.clone();
+        child.dsml_parser = parent.dsml_parser.clone();
         child.checkpoint_id = parent.checkpoint_id.clone();
 
         parent.emit_telemetry(TelemetryEventKind::Forked {
@@ -1030,60 +1346,62 @@ impl StreamManager {
         Ok(summary)
     }
 
-    /// Save a durable named checkpoint manifest strictly when all five unfed-input
-    /// counters are zero under one lock.
-    pub fn save_checkpoint(
+    /// Build the owner-namespaced Selene manifest envelope JSON and validate size BEFORE mutating state.
+    pub fn build_checkpoint_envelope(
         &self,
         stream_id: &str,
         owner_id: &str,
-        req: CheckpointSaveRequest,
+        req: &CheckpointSaveRequest,
         model_id: &str,
         template_sha256: &str,
-    ) -> std::result::Result<CheckpointRecord, StreamError> {
+    ) -> std::result::Result<(String, CheckpointRecord, Vec<u32>, String, flare_selene::PrefixKey), StreamError> {
         validate_opaque_id(&req.checkpoint_id, "checkpoint")
             .map_err(StreamError::InvalidArgument)?;
+        {
+            let ckpts = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
+            let ck_key = CheckpointKey {
+                owner_id: owner_id.to_owned(),
+                checkpoint_id: req.checkpoint_id.clone(),
+            };
+            if !ckpts.contains_key(&ck_key)
+                && ckpts.keys().filter(|k| k.owner_id == owner_id).count() >= MAX_CHECKPOINTS_PER_OWNER
+            {
+                return Err(StreamError::Conflict(format!(
+                    "per-owner checkpoint limit ({MAX_CHECKPOINTS_PER_OWNER}) reached"
+                )));
+            }
+        }
         let handle = self.get_stream_handle(stream_id, owner_id)?;
-        let (prefix_sha256, consumed_tokens, digest, system_prompt_len, created_unix_ms) = {
-            let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let (prefix_sha256, consumed_tokens, digest, system_prompt_len, committed_tokens, committed_text, created_unix_ms) = {
+            let st = handle.lock().unwrap_or_else(|e| e.into_inner());
             st.ensure_zero_unfed()?;
             let consumed = (st.immutable_system_prefix.system_tokens.len()
                 + st.committed_tokens.len()) as u64;
             let record_digest = st.state_digest();
-            let prefix_sha = st.immutable_system_prefix.prefix_sha256.clone();
-            let sys_len = st.immutable_system_prefix.system_prompt.len();
-            let ts = now_unix_ms();
-            st.checkpoint_id = Some(req.checkpoint_id.clone());
-            st.emit_telemetry(TelemetryEventKind::CheckpointSaved {
-                checkpoint_id: req.checkpoint_id.clone(),
-            });
-            (prefix_sha, consumed, record_digest, sys_len, ts)
+            (
+                st.immutable_system_prefix.prefix_sha256.clone(),
+                consumed,
+                record_digest,
+                st.immutable_system_prefix.system_prompt.len(),
+                st.committed_tokens.clone(),
+                st.committed_text.clone(),
+                now_unix_ms(),
+            )
         };
-
-        let mut persisted_on_disk = false;
-        if let Some(dir) = self.checkpoint_dir.as_deref() {
-            let envelope = serde_json::json!({
-                "prefix_sha256": prefix_sha256,
-                "model_id": model_id,
-                "template_sha256": template_sha256,
-                "system_prompt_len": system_prompt_len,
-                "metadata": req.metadata,
-            });
-            let pin = flare_selene::NamedCheckpointPin {
-                version: flare_selene::named_pins::NAMED_PIN_SCHEMA_VERSION,
-                id: req.checkpoint_id.clone(),
-                key: flare_selene::PrefixKey {
-                    consumed_tokens,
-                    digest,
-                },
-                ancestors: Vec::new(),
-                created_unix_ms,
-                metadata_json: Some(envelope.to_string()),
-            };
-            flare_selene::named_pins::write_pin_manifest(dir, &pin)
-                .map_err(|err| StreamError::Internal(err.to_string()))?;
-            persisted_on_disk = true;
-        }
-
+        let envelope = serde_json::json!({
+            "owner_id": owner_id,
+            "checkpoint_id": req.checkpoint_id,
+            "prefix_sha256": prefix_sha256,
+            "model_id": model_id,
+            "template_sha256": template_sha256,
+            "system_prompt_len": system_prompt_len,
+            "committed_tokens": committed_tokens,
+            "committed_text": committed_text,
+            "metadata": req.metadata,
+        })
+        .to_string();
+        flare_selene::named_pins::validate_metadata_json(Some(&envelope))
+            .map_err(|err| StreamError::InvalidArgument(err.to_string()))?;
         let record = CheckpointRecord {
             checkpoint_id: req.checkpoint_id.clone(),
             prefix_sha256,
@@ -1093,29 +1411,126 @@ impl StreamManager {
             template_sha256: template_sha256.to_owned(),
             system_prompt_len,
             created_unix_ms,
-            persisted_on_disk,
-            metadata: req.metadata,
+            persisted_on_disk: true,
+            metadata: req.metadata.clone(),
+        };
+        let pin_id = namespaced_pin_id(owner_id, &req.checkpoint_id);
+        let key = flare_selene::PrefixKey {
+            consumed_tokens,
+            digest,
+        };
+        Ok((pin_id, record, committed_tokens, envelope, key))
+    }
+
+    /// Commit checkpoint metadata and telemetry strictly AFTER durable L3 persistence succeeds.
+    pub fn record_persisted_checkpoint(
+        &self,
+        stream_id: &str,
+        owner_id: &str,
+        pin_id: String,
+        record: CheckpointRecord,
+        committed_tokens: Vec<u32>,
+        committed_text: String,
+    ) -> std::result::Result<(), StreamError> {
+        let key = CheckpointKey {
+            owner_id: owner_id.to_owned(),
+            checkpoint_id: record.checkpoint_id.clone(),
         };
         self.checkpoints
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(req.checkpoint_id, record.clone());
+            .insert(
+                key,
+                StoredCheckpoint {
+                    owner_id: owner_id.to_owned(),
+                    pin_id,
+                    committed_tokens,
+                    committed_text,
+                    record: record.clone(),
+                },
+            );
+        if let Ok(handle) = self.get_stream_handle(stream_id, owner_id) {
+            let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+            st.checkpoint_id = Some(record.checkpoint_id.clone());
+            st.emit_telemetry(TelemetryEventKind::CheckpointSaved {
+                checkpoint_id: record.checkpoint_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Save a durable named checkpoint manifest strictly when all five unfed-input
+    /// counters are zero and metadata validates BEFORE any state or telemetry mutation.
+    pub fn save_checkpoint(
+        &self,
+        stream_id: &str,
+        owner_id: &str,
+        req: CheckpointSaveRequest,
+        model_id: &str,
+        template_sha256: &str,
+    ) -> std::result::Result<CheckpointRecord, StreamError> {
+        let (pin_id, mut record, committed_tokens, envelope, key) =
+            self.build_checkpoint_envelope(stream_id, owner_id, &req, model_id, template_sha256)?;
+        let committed_text = self
+            .get_stream_handle(stream_id, owner_id)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committed_text
+            .clone();
+        if let Some(dir) = self.checkpoint_dir.as_deref() {
+            let pin = flare_selene::NamedCheckpointPin {
+                version: flare_selene::named_pins::NAMED_PIN_SCHEMA_VERSION,
+                id: pin_id.clone(),
+                key,
+                ancestors: Vec::new(),
+                created_unix_ms: record.created_unix_ms,
+                metadata_json: Some(envelope),
+            };
+            flare_selene::named_pins::write_pin_manifest(dir, &pin)
+                .map_err(|err| StreamError::Internal(err.to_string()))?;
+            record.persisted_on_disk = true;
+        } else {
+            record.persisted_on_disk = false;
+        }
+        self.record_persisted_checkpoint(
+            stream_id,
+            owner_id,
+            pin_id,
+            record.clone(),
+            committed_tokens,
+            committed_text,
+        )?;
         Ok(record)
     }
 
-    /// Retrieve one checkpoint record and verify compatibility against the active model/template.
+    /// Retrieve one owner-scoped checkpoint record and verify model/template compatibility.
     pub fn get_checkpoint(
         &self,
+        owner_id: &str,
         checkpoint_id: &str,
         expected_model_id: Option<&str>,
     ) -> std::result::Result<CheckpointRecord, StreamError> {
+        self.get_checkpoint_with_template(owner_id, checkpoint_id, expected_model_id, None)
+    }
+
+    pub fn get_checkpoint_with_template(
+        &self,
+        owner_id: &str,
+        checkpoint_id: &str,
+        expected_model_id: Option<&str>,
+        expected_template_sha256: Option<&str>,
+    ) -> std::result::Result<CheckpointRecord, StreamError> {
         validate_opaque_id(checkpoint_id, "checkpoint").map_err(StreamError::InvalidArgument)?;
+        let key = CheckpointKey {
+            owner_id: owner_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+        };
         let record = self
             .checkpoints
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(checkpoint_id)
-            .cloned()
+            .get(&key)
+            .map(|entry| entry.record.clone())
             .ok_or_else(|| {
                 StreamError::NotFound(format!("checkpoint {checkpoint_id:?} not found"))
             })?;
@@ -1128,43 +1543,86 @@ impl StreamManager {
                 record.model_id, expected
             )));
         }
+        if let Some(expected_tpl) = expected_template_sha256
+            && !record.template_sha256.is_empty()
+            && record.template_sha256 != expected_tpl
+        {
+            return Err(StreamError::Conflict(format!(
+                "checkpoint {checkpoint_id:?} template fingerprint mismatch"
+            )));
+        }
         Ok(record)
     }
 
-    pub fn list_checkpoints(&self) -> Vec<CheckpointRecord> {
+    pub fn list_checkpoints(&self, owner_id: &str) -> Vec<CheckpointRecord> {
         let mut records: Vec<_> = self
             .checkpoints
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .filter(|entry| entry.owner_id == owner_id)
+            .map(|entry| entry.record.clone())
             .collect();
         records.sort_by(|a, b| a.checkpoint_id.cmp(&b.checkpoint_id));
         records
     }
 
-    pub fn delete_checkpoint(&self, checkpoint_id: &str) -> std::result::Result<(), StreamError> {
-        validate_opaque_id(checkpoint_id, "checkpoint").map_err(StreamError::InvalidArgument)?;
-        let removed = self
-            .checkpoints
+    pub fn checkpoint_pin_id(&self, owner_id: &str, checkpoint_id: &str) -> Option<String> {
+        let key = CheckpointKey {
+            owner_id: owner_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+        };
+        self.checkpoints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|e| e.pin_id.clone())
+    }
+
+    /// Remove checkpoint entry from memory strictly AFTER disk unlink succeeds.
+    pub fn remove_checkpoint_record(
+        &self,
+        owner_id: &str,
+        checkpoint_id: &str,
+    ) -> std::result::Result<(), StreamError> {
+        let key = CheckpointKey {
+            owner_id: owner_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+        };
+        self.checkpoints
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(checkpoint_id);
+            .remove(&key);
+        Ok(())
+    }
+
+    pub fn delete_checkpoint(
+        &self,
+        owner_id: &str,
+        checkpoint_id: &str,
+    ) -> std::result::Result<(), StreamError> {
+        validate_opaque_id(checkpoint_id, "checkpoint").map_err(StreamError::InvalidArgument)?;
+        let key = CheckpointKey {
+            owner_id: owner_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+        };
+        let pin_id = self
+            .checkpoints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|e| e.pin_id.clone())
+            .ok_or_else(|| {
+                StreamError::NotFound(format!("checkpoint {checkpoint_id:?} not found"))
+            })?;
         if let Some(dir) = self.checkpoint_dir.as_deref() {
-            let file_removed = flare_selene::named_pins::remove_pin_manifest(dir, checkpoint_id)
+            let _ = flare_selene::named_pins::remove_pin_manifest(dir, &pin_id)
                 .map_err(|err| StreamError::Internal(err.to_string()))?;
-            if removed.is_none() && !file_removed {
-                return Err(StreamError::NotFound(format!(
-                    "checkpoint {checkpoint_id:?} not found"
-                )));
-            }
-            return Ok(());
         }
-        if removed.is_none() {
-            return Err(StreamError::NotFound(format!(
-                "checkpoint {checkpoint_id:?} not found"
-            )));
-        }
+        self.checkpoints
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         Ok(())
     }
 }

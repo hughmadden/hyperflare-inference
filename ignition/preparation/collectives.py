@@ -406,6 +406,42 @@ class CollectivePreparation:
         self.register_group(ranks, group)
         return group
 
+    def ensure_all_subgroups(self, cohorts):
+        """Create every multi-rank cohort subgroup in deterministic global order on all ranks."""
+        ordered = sorted(cohorts, key=lambda c: tuple(c.ranks))
+        for cohort in ordered:
+            ranks = tuple(cohort.ranks)
+            if len(ranks) > 1 and ranks != self.ranks:
+                self.ensure_subgroup(ranks)
+
+    def subgroup_coordinator(self, ranks):
+        """Return a dedicated coordinator sized strictly for ``ranks`` without mutating ``self``."""
+        ranks = tuple(ranks)
+        if ranks == self.ranks:
+            return self
+        group = self.ensure_subgroup(ranks)
+        if group is None:
+            return None
+        sub = object.__new__(CollectivePreparation)
+        sub.group = group
+        sub.ranks = ranks
+        sub.control_groups = {ranks: group}
+        sub.operation_ranks = {}
+        sub._divergent_decl_cohorts = {}
+        sub._decl_key_members = {}
+        sub.timeout = self.timeout
+        sub_hosts = tuple(
+            host for host, rank in zip(self.hosts, self.ranks, strict=True) if rank in ranks
+        )
+        sub.hosts = sub_hosts
+        sub.local_ranks = sub_hosts.count(host_identity())
+        sub._progress_packet = torch.zeros(2048, dtype=torch.uint8, device="cpu")
+        sub._progress_received = list(
+            torch.empty((len(ranks), 2048), dtype=torch.uint8, device="cpu").unbind()
+        )
+        sub._subgroup_packets = {}
+        return sub
+
     def cohort_same_on_every_rank(self, ranks, value):
         ranks = tuple(ranks)
         if len(ranks) <= 1:
@@ -436,30 +472,15 @@ class CollectivePreparation:
         ranks = tuple(ranks)
         if len(ranks) <= 1:
             return {}, False
-        if ranks == self.ranks:
-            return self.reconcile_selections(requests)
-        group = self.ensure_subgroup(ranks)
-        orig_group, orig_ranks = self.group, self.ranks
-        self.group, self.ranks = group, ranks
-        try:
-            return self.reconcile_selections(requests)
-        finally:
-            self.group, self.ranks = orig_group, orig_ranks
+        sub = self.subgroup_coordinator(ranks)
+        return sub.reconcile_selections(requests)
 
     def cohort_agree_selections(self, ranks, selections):
         ranks = tuple(ranks)
         if len(ranks) <= 1:
             return
-        if ranks == self.ranks:
-            self.agree_selections(selections)
-            return
-        group = self.ensure_subgroup(ranks)
-        orig_group, orig_ranks = self.group, self.ranks
-        self.group, self.ranks = group, ranks
-        try:
-            self.agree_selections(selections)
-        finally:
-            self.group, self.ranks = orig_group, orig_ranks
+        sub = self.subgroup_coordinator(ranks)
+        sub.agree_selections(selections)
 
     def _global_rank(self):
         try:

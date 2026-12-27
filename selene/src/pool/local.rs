@@ -142,6 +142,13 @@ impl HostStore for Tiers {
         self.0.as_ref()?.get_named_checkpoint(id)
     }
 
+    fn take_named_pin_outcomes(&mut self) -> Vec<crate::store::NamedPinOutcome> {
+        self.0
+            .as_mut()
+            .map(|tiers| tiers.take_named_pin_outcomes())
+            .unwrap_or_default()
+    }
+
     fn named_checkpoint_dir(&self) -> Option<std::path::PathBuf> {
         self.0.as_ref()?.named_checkpoint_dir()
     }

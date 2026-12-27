@@ -1884,9 +1884,18 @@ fn assemble_lcm_deployments_with_options(
 
     let canonical_source = &sources[entries[0].source_idx];
     let canonical_deployment = &canonical_source.deployments[entries[0].dep_idx];
+    let allow_mixed_hardware = sources.iter().any(|s| {
+        s.deployments.iter().any(|d| {
+            d.body
+                .cluster
+                .as_ref()
+                .is_some_and(|c| c.topology == runtime::ClusterTopology::TopologyHubSpoke as i32)
+        })
+    });
     for source in &sources {
         if source.core.model_identity != canonical_source.core.model_identity
-            || source.core.hardware_identity != canonical_source.core.hardware_identity
+            || (!allow_mixed_hardware
+                && source.core.hardware_identity != canonical_source.core.hardware_identity)
             || source.core.publisher != canonical_source.core.publisher
             || source.core.frontend != canonical_source.core.frontend
             || source.core.sampling_defaults != canonical_source.core.sampling_defaults
@@ -4484,6 +4493,7 @@ mod tests {
             token_map: vec![0, 1],
             pad_token_id: 0,
             compressed_vocabulary: 2,
+            owner_ranks: vec![],
             tables: vec![pwire::EngramTable {
                 layer: 0,
                 rows,
@@ -5097,6 +5107,7 @@ mod tests {
                 token_map: vec![0, 1, 2, 3],
                 pad_token_id: 0,
                 compressed_vocabulary: 4,
+                owner_ranks: vec![],
                 tables: vec![pwire::EngramTable {
                     layer: 1,
                     rows: rows_per_shard * 4,
@@ -5521,6 +5532,7 @@ mod tests {
             Some(runtime::Cluster {
                 world: 3,
                 export_id: "exp-tp3".into(),
+                ..Default::default()
             }),
         );
         publish_synthetic_lcm_core_with_cluster(
@@ -5534,6 +5546,7 @@ mod tests {
             Some(runtime::Cluster {
                 world: 4,
                 export_id: "exp-tp4".into(),
+                ..Default::default()
             }),
         );
 

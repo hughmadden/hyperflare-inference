@@ -17,7 +17,7 @@ mod inference;
 mod listener;
 mod latency;
 mod loop_guard;
-mod managed;
+pub(crate) mod managed;
 pub use crate::qos::signed::VerifierConfig as QosVerifierConfig;
 pub use latency::FirstResponseSnapshot;
 pub use loop_guard::{ThinkingLoopGuardMode, parse_alias_thinking_loop_guard};
@@ -352,10 +352,67 @@ impl ServingRuntime {
         }
     }
 
-    fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
+    pub(crate) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         match self {
             Self::Text { model, .. } => model.input_store(),
             Self::Diffusion(_) => None,
+        }
+    }
+
+    pub(crate) fn pin_named_checkpoint(
+        &self,
+        id: String,
+        key: flare_selene::PrefixKey,
+        metadata_json: Option<String>,
+    ) -> Result<flare_selene::NamedPinStatus> {
+        match self {
+            Self::Text { model, .. } => model.pin_named_checkpoint(id, key, metadata_json),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Unavailable,
+                "durable named checkpoints require a text runtime with --prefix-cache-disk",
+            )),
+        }
+    }
+
+    pub(crate) fn unpin_named_checkpoint(&self, id: String) -> Result<bool> {
+        match self {
+            Self::Text { model, .. } => model.unpin_named_checkpoint(id),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Unavailable,
+                "durable named checkpoints require a text runtime with --prefix-cache-disk",
+            )),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn list_named_checkpoints(&self) -> Result<Vec<flare_selene::NamedCheckpointPin>> {
+        match self {
+            Self::Text { model, .. } => model.list_named_checkpoints(),
+            Self::Diffusion(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn get_named_checkpoint(
+        &self,
+        id: String,
+    ) -> Result<Option<flare_selene::NamedCheckpointPin>> {
+        match self {
+            Self::Text { model, .. } => model.get_named_checkpoint(id),
+            Self::Diffusion(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn named_checkpoint_dir(&self) -> Result<Option<std::path::PathBuf>> {
+        match self {
+            Self::Text { model, .. } => model.named_checkpoint_dir(),
+            Self::Diffusion(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn drain_named_pin_outcomes(&self) -> Result<Vec<flare_selene::NamedPinOutcome>> {
+        match self {
+            Self::Text { model, .. } => model.drain_named_pin_outcomes(),
+            Self::Diffusion(_) => Ok(Vec::new()),
         }
     }
 
@@ -535,7 +592,7 @@ pub(crate) struct HttpState {
     /// Generic continuous streaming sessions and opaque durable named checkpoints.
     pub(crate) streams: Arc<crate::stream::StreamManager>,
     /// Signed QoS v1 ingress gate, VIP seat reservation, and upload concurrency limiter.
-    qos: Option<managed::ManagedQos>,
+    pub(crate) qos: Option<managed::ManagedQos>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -1458,9 +1515,7 @@ impl Server {
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
             traces: Arc::new(traces::TraceStore::default()),
             streams: Arc::new(crate::stream::StreamManager::new(
-                runtime
-                    .input_store()
-                    .and_then(|s| s.directory().map(std::path::Path::to_path_buf)),
+                runtime.named_checkpoint_dir().ok().flatten(),
             )),
             qos: managed_qos,
         });
@@ -3151,7 +3206,7 @@ fn try_admit_generation_for_lane(state: &HttpState, lane_is_vip: Option<bool>) -
     }
 }
 
-fn check_signed_ingress_available(
+pub(crate) fn check_signed_ingress_available(
     state: &HttpState,
 ) -> std::result::Result<(), (StatusCode, String)> {
     let accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
@@ -3210,7 +3265,7 @@ async fn admit_telemetry(
 }
 
 /// Drop guard that records request completion time for idle auto-sleep tracking.
-struct ActivityTouchGuard(Arc<HttpState>);
+pub(crate) struct ActivityTouchGuard(pub(crate) Arc<HttpState>);
 
 impl Drop for ActivityTouchGuard {
     fn drop(&mut self) {
@@ -3218,13 +3273,13 @@ impl Drop for ActivityTouchGuard {
     }
 }
 
-async fn admit_generation_with_wake(
+pub(crate) async fn admit_generation_with_wake(
     state: &Arc<HttpState>,
 ) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
     admit_generation_for_lane_with_wake(state, None).await
 }
 
-async fn admit_verified_signed_generation(
+pub(crate) async fn admit_verified_signed_generation(
     state: &Arc<HttpState>,
     lane_is_vip: bool,
 ) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {

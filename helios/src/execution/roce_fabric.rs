@@ -3529,7 +3529,7 @@ mod tests {
             .map(|host| {
                 vec![Endpoint {
                     name: format!("r{host}d0"),
-                    ipv4: Some((Ipv4Addr::new(10, 0, 140, host), 24)),
+                    ipv4: Some((Ipv4Addr::new(192, 0, 2, host), 24)),
                     ..Endpoint::default()
                 }]
             })

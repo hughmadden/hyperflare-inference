@@ -209,20 +209,38 @@ impl RoceTransport {
         let hca_names: Vec<&str> = topology.hcas.iter().map(|s| s.as_str()).collect();
         let gid_indices: Vec<i32> = topology.gid_indices.iter().map(|&g| g as i32).collect();
         let proxy = unsafe {
-            RoceProxy::create_with_gids_and_abi(
-                seq_abi,
-                spec.world,
-                spec.rank,
-                &hca_names,
-                &gid_indices,
-                topology.traffic_class as i32,
-                PROXY_LANES,
-                region,
-                spec.region_bytes,
-                spec.slot_bytes,
-                spec.pipe_bytes,
-                spec.varlen_bytes,
-            )
+            if topology.shape == Shape::Star {
+                RoceProxy::create_star_with_gids_and_abi(
+                    seq_abi,
+                    spec.world,
+                    spec.rank,
+                    0,
+                    &hca_names,
+                    &gid_indices,
+                    topology.traffic_class as i32,
+                    PROXY_LANES,
+                    region,
+                    spec.region_bytes,
+                    spec.slot_bytes,
+                    spec.pipe_bytes,
+                    spec.varlen_bytes,
+                )
+            } else {
+                RoceProxy::create_with_gids_and_abi(
+                    seq_abi,
+                    spec.world,
+                    spec.rank,
+                    &hca_names,
+                    &gid_indices,
+                    topology.traffic_class as i32,
+                    PROXY_LANES,
+                    region,
+                    spec.region_bytes,
+                    spec.slot_bytes,
+                    spec.pipe_bytes,
+                    spec.varlen_bytes,
+                )
+            }
         }
         .map_err(|text| failure(format!("RoCE transport setup failed: {text}")))?;
 
@@ -281,7 +299,7 @@ impl RoceTransport {
         for (peer, links) in self.topology.routes.iter().enumerate() {
             for rail in 0..rails {
                 let (local, remote) =
-                    if peer == self.spec.rank || self.topology.shape.relays() && links.is_empty() {
+                    if !self.topology.shape.linked(self.spec.rank, peer, self.spec.world) {
                         (0, 0)
                     } else {
                         links[rail]

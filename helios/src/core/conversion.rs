@@ -553,20 +553,44 @@ impl Verified {
                     "rank body identity differs from its envelope record",
                 ));
             }
-            let rank_count = if deployment.tensor_parallel == 0 {
-                deployment.ranks.len() as u32
-            } else {
-                deployment.tensor_parallel
-            };
-            if body.rank >= rank_count {
+            let physical_world = deployment.ranks.len() as u32;
+            if body.rank >= physical_world {
                 return Err(invalid("rank id is outside its deployment"));
             }
-            if let Some(cluster) = &deployment.cluster
-                && !cluster.rank_roles.is_empty()
-                && body.role != runtime::RankRole::Unspecified as i32
-                && cluster.rank_roles.get(body.rank as usize).copied() != Some(body.role)
-            {
-                return Err(invalid("rank body role disagrees with cluster rank_roles"));
+            let body_role = runtime::RankRole::try_from(body.role)
+                .map_err(|_| invalid("unknown rank body role"))?;
+            if let Some(cluster) = &deployment.cluster {
+                let topology = runtime::ClusterTopology::try_from(cluster.topology)
+                    .map_err(|_| invalid("unknown cluster topology"))?;
+                if !cluster.rank_roles.is_empty() {
+                    let expected = cluster.rank_roles.get(body.rank as usize).copied();
+                    if expected != Some(body.role) {
+                        return Err(invalid("rank body role disagrees with cluster rank_roles"));
+                    }
+                } else if topology == runtime::ClusterTopology::TopologyHubSpoke
+                    && body_role != runtime::RankRole::Unspecified
+                {
+                    let expected = if body.rank == 0 {
+                        runtime::RankRole::Coordinator
+                    } else {
+                        runtime::RankRole::ComputePeer
+                    };
+                    if body_role != expected {
+                        return Err(invalid(
+                            "rank body role disagrees with default hub-spoke role assignment",
+                        ));
+                    }
+                } else if topology != runtime::ClusterTopology::TopologyHubSpoke
+                    && body_role != runtime::RankRole::Unspecified
+                {
+                    return Err(invalid(
+                        "symmetric deployment rank body cannot carry a hub-spoke role",
+                    ));
+                }
+            } else if body_role != runtime::RankRole::Unspecified {
+                return Err(invalid(
+                    "non-cluster deployment rank body cannot carry a hub-spoke role",
+                ));
             }
             let commitment = deployment
                 .ranks

@@ -382,11 +382,13 @@ pub(crate) fn validate_ranks(
     ranks: &[RankOutput],
     cluster: Option<&wire::Cluster>,
 ) -> Result<()> {
+    let is_hub_spoke = cluster
+        .is_some_and(|c| c.topology == wire::ClusterTopology::TopologyHubSpoke as i32);
     let hardware = ranks
         .iter()
         .filter_map(|rank| rank.hardware.as_deref())
         .collect::<BTreeSet<_>>();
-    if hardware.len() > 1 {
+    if !is_hub_spoke && hardware.len() > 1 {
         return Err(invalid("rank exports disagree about the preparing device"));
     }
     if let Some(cluster) = cluster
@@ -939,12 +941,25 @@ fn publish_payload_with_fd_limits(
                 }
             }
         }
+        let is_hub_spoke = cluster
+            .as_ref()
+            .is_some_and(|c| c.topology == wire::ClusterTopology::TopologyHubSpoke as i32);
+        let rank_architectures = if is_hub_spoke {
+            ranks
+                .iter()
+                .map(|r| pwire::RankArchitecture {
+                    architecture: r.index.ranks[0].architecture.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         #[allow(deprecated)]
         let deployment = pwire::DeploymentBody {
             deployment_id: deployment_id.clone(),
             architecture,
-            rank_architectures: Vec::new(),
-            tensor_parallel: rank_count,
+            rank_architectures,
+            tensor_parallel: if is_hub_spoke { 1 } else { rank_count },
             contract: root_rank.contract.clone(),
             cluster: cluster.clone(),
             rebuild: root_rank.rebuild.clone(),
@@ -4587,6 +4602,7 @@ mod payload_export_tests {
                 pad_token_id: if single_plane { 0 } else { 1 },
                 compressed_vocabulary: if single_plane { world } else { 100 },
                 tables: vec![table],
+                ..Default::default()
             });
             let mut ranks = vec![rank.clone()];
             if partitioned {
@@ -4738,6 +4754,7 @@ mod payload_export_tests {
             token_map: vec![],
             pad_token_id: 1,
             compressed_vocabulary: 100,
+            owner_ranks: vec![],
             tables: vec![wire::EngramTable {
                 layer: 1, rows: 1, embedding_width: 160, scale_block: 16,
                 weights: Some(wire::Span { offset: 12288, nbytes: 80, filename: String::new() }),
@@ -5271,6 +5288,7 @@ mod payload_export_tests {
             token_map: vec![1, 2],
             pad_token_id: 0,
             compressed_vocabulary: 4,
+            owner_ranks: vec![],
             tables: vec![
                 wire::EngramTable {
                     layer: 1,
@@ -5734,6 +5752,7 @@ mod payload_export_tests {
             token_map: vec![1, 2],
             pad_token_id: 0,
             compressed_vocabulary: 4,
+            owner_ranks: vec![],
             tables: vec![
                 wire::EngramTable {
                     layer: 1,
@@ -6095,6 +6114,7 @@ mod payload_export_tests {
             token_map: vec![1, 2],
             pad_token_id: 0,
             compressed_vocabulary: 4,
+            owner_ranks: vec![],
             tables: vec![
                 wire::EngramTable {
                     layer: 1,
@@ -6221,6 +6241,7 @@ mod payload_export_tests {
             token_map: vec![1, 2],
             pad_token_id: 0,
             compressed_vocabulary: 4,
+            owner_ranks: vec![],
             tables: vec![wire::EngramTable {
                 layer: 1,
                 rows: 2,
@@ -6380,6 +6401,7 @@ mod payload_export_tests {
         let cluster = wire::Cluster {
             world: 1,
             export_id: "custom-export".into(),
+            ..Default::default()
         };
         let output = base.join("core");
         publish_payload(
@@ -6483,6 +6505,7 @@ mod payload_export_tests {
             Some(wire::Cluster {
                 world: 1,
                 export_id: uuid_export_id.into(),
+                ..Default::default()
             }),
             &publisher(),
             None,
@@ -6505,6 +6528,7 @@ mod payload_export_tests {
             Some(wire::Cluster {
                 world: 1,
                 export_id: uuid_export_id.into(),
+                ..Default::default()
             }),
             &publisher(),
             None,
@@ -6529,6 +6553,7 @@ mod payload_export_tests {
             Some(wire::Cluster {
                 world: 1,
                 export_id: uuid_export_id.into(),
+                ..Default::default()
             }),
             &publisher(),
             None,
@@ -8503,6 +8528,7 @@ mod lcm_pipeline_tests {
             token_map: vec![1, 2],
             pad_token_id: 0,
             compressed_vocabulary: 4,
+            owner_ranks: vec![],
             tables: vec![wire::EngramTable {
                 layer: 1,
                 rows: 4,

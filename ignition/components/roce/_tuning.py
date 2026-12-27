@@ -84,15 +84,35 @@ def _hca_count(query: RoceQuery) -> int:
 
 
 def _allowed_rails(query: RoceQuery) -> tuple[str, ...]:
+    # Rail count is fixed by Proxy.connect(); advertise only the active runtime rail mode
+    # so autotuning never races identical candidates under different rail labels.
     if _hca_count(query) >= 2:
-        return RAIL_MODES
+        return ("dual_stripe",)
     return ("single_rail",)
 
 
+def _allowed_poll_backoff_ns() -> tuple[int, ...]:
+    # Kernel poll loops do not yet consume a backoff parameter; keep only 0 executable.
+    return (0,)
+
+
 def _allowed_algorithms(query: RoceQuery) -> tuple[str, ...]:
-    if query.surface == "AllReduce.all_reduce" and int(query.setup.get("pipe_chunks", 0)) > 0:
-        return ALGORITHMS
-    return ("oneshot",)
+    if query.surface != "AllReduce.all_reduce":
+        return ("oneshot",)
+    payload = _payload_bytes(query)
+    max_size = query.setup.get("max_size")
+    pipe_bytes = query.setup.get("pipe_bytes")
+    can_oneshot = payload is None or max_size is None or payload <= int(max_size)
+    can_twoshot = (
+        int(query.setup.get("pipe_chunks", 0)) > 0
+        and (payload is None or pipe_bytes is None or payload <= int(pipe_bytes))
+    )
+    out = []
+    if can_oneshot:
+        out.append("oneshot")
+    if can_twoshot:
+        out.append("twoshot")
+    return tuple(out) if out else ("oneshot",)
 
 
 def _validate_query(query: RoceQuery, _device) -> None:
@@ -126,9 +146,9 @@ def _validate_config(query: RoceQuery, config: RoceConfig, _device) -> None:
             f"algorithm {config.algorithm!r} is ineligible for surface={query.surface!r} "
             f"and pipe_chunks={query.setup.get('pipe_chunks', 0)}"
         )
-    if config.poll_backoff_ns not in POLL_BACKOFF_NS_CANDIDATES:
+    if config.poll_backoff_ns not in _allowed_poll_backoff_ns():
         raise ValueError(
-            f"poll_backoff_ns must be one of {POLL_BACKOFF_NS_CANDIDATES}, "
+            f"poll_backoff_ns must be one of {_allowed_poll_backoff_ns()}, "
             f"got {config.poll_backoff_ns!r}"
         )
 
@@ -154,7 +174,7 @@ def _parameters(query: RoceQuery, _device) -> ParameterSpace:
             "threads": THREADS_CANDIDATES,
             "rail_mode": _allowed_rails(query),
             "algorithm": _allowed_algorithms(query),
-            "poll_backoff_ns": POLL_BACKOFF_NS_CANDIDATES,
+            "poll_backoff_ns": _allowed_poll_backoff_ns(),
         },
     )
 
@@ -172,6 +192,8 @@ def _collective_signature(query: RoceQuery) -> dict[str, object]:
     return {
         "topology": query.topology,
         "world_size": query.world_size,
+        "peer_hosts": tuple(query.peer_hosts),
+        "hca_names": tuple(query.hca_names),
         "hca_count": _hca_count(query),
         "link_speed_gbps": int(query.setup.get("link_speed_gbps", 0)),
         "traffic_class": int(query.setup.get("traffic_class", 0)),
@@ -213,9 +235,11 @@ def _collective_bucket(query: RoceQuery) -> CollectiveBucket | None:
         token_band = [0, upper_bytes]
     return CollectiveBucket(
         identity={
-            "version": 2,
+            "version": 3,
             "topology": query.topology,
             "world_size": query.world_size,
+            "peer_hosts": tuple(query.peer_hosts),
+            "hca_names": tuple(query.hca_names),
             "hca_count": _hca_count(query),
             "link_speed_gbps": int(query.setup.get("link_speed_gbps", 0)),
             "traffic_class": int(query.setup.get("traffic_class", 0)),
@@ -245,8 +269,8 @@ def _encode_query(query: RoceQuery) -> dict[str, object]:
 
 TUNING = TuningContract(
     component_id="comm.roce",
-    query_schema_version=2,
-    config_schema_version=2,
+    query_schema_version=23,
+    config_schema_version=23,
     query_fields=frozenset(RoceQuery.__dataclass_fields__),
     config_fields=frozenset(RoceConfig.__dataclass_fields__),
     encode_query=_encode_query,
@@ -262,7 +286,7 @@ TUNING = TuningContract(
         Knob(name="algorithm", values=None, binding=ParameterBinding.COMPILE),
         Knob(
             name="poll_backoff_ns",
-            values=POLL_BACKOFF_NS_CANDIDATES,
+            values=None,
             binding=ParameterBinding.RUNTIME,
         ),
     ),

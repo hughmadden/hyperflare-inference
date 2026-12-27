@@ -108,8 +108,12 @@ def _validate_query(query: RoceHubSpokeQuery, _device) -> None:
 
 def _allowed_rails(query: RoceHubSpokeQuery) -> tuple[str, ...]:
     if query.hca_count >= 2:
-        return RAIL_MODES
+        return ("dual_stripe",)
     return ("single_rail",)
+
+
+def _allowed_poll_backoff_ns() -> tuple[int, ...]:
+    return (0,)
 
 
 def _allowed_transfer_paths(query: RoceHubSpokeQuery) -> tuple[str, ...]:
@@ -136,9 +140,9 @@ def _validate_config(
         raise ValueError(
             f"rail_mode {config.rail_mode!r} is ineligible for hca_count={query.hca_count}"
         )
-    if config.poll_backoff_ns not in POLL_BACKOFF_NS_CANDIDATES:
+    if config.poll_backoff_ns not in _allowed_poll_backoff_ns():
         raise ValueError(
-            f"poll_backoff_ns must be one of {POLL_BACKOFF_NS_CANDIDATES}, "
+            f"poll_backoff_ns must be one of {_allowed_poll_backoff_ns()}, "
             f"got {config.poll_backoff_ns!r}"
         )
     if config.transfer_path not in _allowed_transfer_paths(query):
@@ -176,7 +180,7 @@ def _parameters(query: RoceHubSpokeQuery, _device) -> ParameterSpace:
             "copy_threads": COPY_THREADS_CANDIDATES,
             "copy_blocks": COPY_BLOCKS_CANDIDATES,
             "rail_mode": _allowed_rails(query),
-            "poll_backoff_ns": POLL_BACKOFF_NS_CANDIDATES,
+            "poll_backoff_ns": _allowed_poll_backoff_ns(),
             "transfer_path": _allowed_transfer_paths(query),
         },
     )
@@ -239,8 +243,8 @@ def _encode_query(query: RoceHubSpokeQuery) -> dict[str, object]:
 
 HUB_SPOKE_TUNING = TuningContract(
     component_id="comm.roce_hub_spoke",
-    query_schema_version=1,
-    config_schema_version=1,
+    query_schema_version=23,
+    config_schema_version=23,
     query_fields=frozenset(RoceHubSpokeQuery.__dataclass_fields__),
     config_fields=frozenset(RoceHubSpokeConfig.__dataclass_fields__),
     encode_query=_encode_query,
@@ -254,7 +258,7 @@ HUB_SPOKE_TUNING = TuningContract(
         Knob(name="copy_threads", values=COPY_THREADS_CANDIDATES, binding=ParameterBinding.COMPILE),
         Knob(name="copy_blocks", values=COPY_BLOCKS_CANDIDATES, binding=ParameterBinding.RUNTIME),
         Knob(name="rail_mode", values=None, binding=ParameterBinding.RUNTIME),
-        Knob(name="poll_backoff_ns", values=POLL_BACKOFF_NS_CANDIDATES, binding=ParameterBinding.RUNTIME),
+        Knob(name="poll_backoff_ns", values=None, binding=ParameterBinding.RUNTIME),
         Knob(name="transfer_path", values=None, binding=ParameterBinding.COMPILE),
     ),
     parameters=_parameters,

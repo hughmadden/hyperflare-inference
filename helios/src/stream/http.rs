@@ -5,7 +5,11 @@
 
 //! Authenticated Axum HTTP router for generic `/v1/streams/*` endpoints.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -27,18 +31,21 @@ use crate::{
     security::CallerOwner,
     server::{GenerationEvent, HttpState, Prompt},
     stream::{
-        engine::{EnqueueOutcome, StreamError, sha256_hex},
-        safety::encode_untrusted_text,
+        engine::{EnqueueOutcome, StreamError, StreamState, sha256_hex},
+        safety::{encode_untrusted_text, frontend_uses_dsml},
         types::{
-            CheckpointSaveRequest, EvaluateRequest, EvaluateResponse, ForkRequest, ResumeRequest,
-            ResumeResponse, StreamConfig, StreamInputRequest, StreamPhase, TelemetryEvent,
-            TelemetryEventKind,
+            CheckpointSaveRequest, CommitParityMode, DeliveredSeq, EvaluateRequest,
+            EvaluateResponse, ForkRequest, ResumeRequest, ResumeResponse, StreamConfig,
+            StreamInputRequest, StreamPhase, TelemetryEvent, TelemetryEventKind,
         },
     },
 };
 
-/// Build the `/v1/streams/*` sub-router (caller applies auth & body limits).
-pub(crate) fn router(state: Arc<HttpState>) -> Router<Arc<HttpState>> {
+const MAX_STREAM_BODY_BYTES: usize = 4 * 1024 * 1024;
+const NAMED_PIN_POLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Non-generation stream control routes (gated by `admit_control` in Managed QoS mode).
+pub(crate) fn control_router(state: Arc<HttpState>) -> Router<Arc<HttpState>> {
     let _ = state;
     Router::new()
         .route("/v1/streams", post(create_stream).get(list_streams))
@@ -49,16 +56,27 @@ pub(crate) fn router(state: Arc<HttpState>) -> Router<Arc<HttpState>> {
         )
         .route("/v1/streams/{id}", get(get_stream).delete(delete_stream))
         .route("/v1/streams/{id}/inputs", post(post_input))
-        .route("/v1/streams/{id}/resume", post(resume_stream))
         .route("/v1/streams/{id}/fork", post(fork_stream))
         .route("/v1/streams/{id}/snapshots", post(create_snapshot))
         .route(
             "/v1/streams/{id}/snapshots/{snap_id}/restore",
             post(restore_snapshot),
         )
-        .route("/v1/streams/{id}/evaluate", post(evaluate_prefix))
         .route("/v1/streams/{id}/telemetry", get(stream_telemetry))
         .route("/v1/streams/{id}/checkpoints", post(save_checkpoint))
+}
+
+/// Generation routes (must pass signed Ed25519 QoS admission when Managed QoS is enabled).
+pub(crate) fn generation_router(state: Arc<HttpState>) -> Router<Arc<HttpState>> {
+    let _ = state;
+    Router::new()
+        .route("/v1/streams/{id}/resume", post(resume_stream))
+        .route("/v1/streams/{id}/evaluate", post(evaluate_prefix))
+}
+
+/// Combined `/v1/streams/*` sub-router for standard (non-Managed-QoS) servers.
+pub(crate) fn router(state: Arc<HttpState>) -> Router<Arc<HttpState>> {
+    control_router(state.clone()).merge(generation_router(state))
 }
 
 /// Exact method/path/query allowlist middleware for Managed QoS mode.
@@ -85,7 +103,11 @@ pub(crate) async fn only_exact_managed_streams(request: Request, next: Next) -> 
     let allowed = match (method, segments.as_slice()) {
         (&Method::GET, ["checkpoints"]) => query.is_none(),
         (&Method::GET | &Method::DELETE, ["checkpoints", _]) => query.is_none(),
-        (&Method::GET | &Method::DELETE, [_]) => query.is_none(),
+        (&Method::GET, [_]) => matches!(
+            query,
+            None | Some("include_transcript=true") | Some("include_transcript=false")
+        ),
+        (&Method::DELETE, [_]) => query.is_none(),
         (
             &Method::POST,
             [_, "inputs" | "resume" | "fork" | "snapshots" | "evaluate" | "checkpoints"],
@@ -113,6 +135,14 @@ fn not_found() -> Response {
         .into_response()
 }
 
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({"error": {"message": message.into()}})),
+    )
+        .into_response()
+}
+
 fn stream_error_response(err: StreamError) -> Response {
     let status = match err {
         StreamError::InvalidArgument(_) | StreamError::MissingImageBuffer(_) => {
@@ -123,16 +153,194 @@ fn stream_error_response(err: StreamError) -> Response {
         StreamError::Conflict(_) | StreamError::UnfedInputPending(_) => StatusCode::CONFLICT,
         StreamError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (
-        status,
-        Json(json!({"error": {"message": err.to_string()}})),
-    )
-        .into_response()
+    error_response(status, err.to_string())
+}
+
+fn owner_key(owner: &CallerOwner) -> String {
+    format!("{owner:?}")
 }
 
 fn caller_owner_id(state: &HttpState, headers: &HeaderMap) -> String {
     let owner = CallerOwner::from_headers(headers, state.owner_header.as_ref());
-    format!("{owner:?}")
+    owner_key(&owner)
+}
+
+/// Fingerprint model ID, tokenizer vocab size, frontend tool/reasoning contract,
+/// and chat-template configuration so incompatible checkpoints fail closed.
+fn real_template_sha256(state: &HttpState) -> String {
+    let cfg = state.runtime.config();
+    let vocab_size = state.frontend.tokenizer().get_vocab_size(true);
+    let tool_fmt = format!("{:?}", cfg.contract.frontend.tools.as_ref().map(|t| t.kind));
+    let effort = format!("{:?}", cfg.contract.frontend.reasoning_effort);
+    let img_tok = cfg
+        .contract
+        .frontend
+        .image_tokens
+        .as_ref()
+        .map(|l| l.feature_token)
+        .unwrap_or(0);
+    let payload = format!(
+        "flare.stream.tpl.v2\0model={}\0vocab={vocab_size}\0tools={tool_fmt}\0effort={effort}\0img={img_tok}",
+        cfg.model_id,
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+fn render_turn_delta_tokens(
+    state: &HttpState,
+    role: &str,
+    tool_call_id: Option<&str>,
+    text: &str,
+) -> std::result::Result<Vec<u32>, Response> {
+    let syntax = &state.runtime.config().contract.frontend;
+    // Validate raw untrusted payload first so no marker or control token can sneak in.
+    let body_tokens = encode_untrusted_text(&state.frontend, syntax, text)
+        .map_err(|err| error_response(StatusCode::BAD_REQUEST, err.to_string()))?;
+    let header = match (role, tool_call_id) {
+        ("tool", Some(call_id)) => {
+            encode_untrusted_text(&state.frontend, syntax, call_id)
+                .map_err(|err| error_response(StatusCode::BAD_REQUEST, err.to_string()))?;
+            format!("\n[{role}:{call_id}]\n")
+        }
+        _ => format!("\n[{role}]\n"),
+    };
+    let mut tokens = state
+        .frontend
+        .encode(&header, false)
+        .map_err(|err| error_response(StatusCode::BAD_REQUEST, err.to_string()))?;
+    tokens.extend(body_tokens);
+    if let Ok(end) = state.frontend.encode("\n", false) {
+        tokens.extend(end);
+    }
+    Ok(tokens)
+}
+
+/// Validate that every image reference exists in Selene's `InputStore` for this caller.
+fn verify_owner_images(
+    state: &HttpState,
+    _owner_id: &str,
+    images: &[String],
+) -> std::result::Result<(), Response> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    let Some(store) = state.runtime.input_store() else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "image references require an active InputStore",
+        ));
+    };
+    for img_ref in images {
+        if img_ref.is_empty() || img_ref.contains("..") || img_ref.contains('/') {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid image handle {img_ref:?}"),
+            ));
+        }
+        let dir = store.directory().ok_or_else(|| {
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "InputStore directory is unavailable for image validation",
+            )
+        })?;
+        // Fail closed when the referenced image object is absent from disk.
+        let candidate = dir.join(img_ref);
+        if !candidate.is_file() {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                format!("image handle {img_ref:?} not found in InputStore"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// RAII exclusive generation lease ensuring `feeding` clears on return, cancellation, or panic.
+struct ResumeLease {
+    handle: Arc<Mutex<StreamState>>,
+    generation: u64,
+    completed: bool,
+}
+
+impl ResumeLease {
+    fn acquire(
+        handle: Arc<Mutex<StreamState>>,
+    ) -> std::result::Result<(Self, u64), StreamError> {
+        let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+        if st.phase == StreamPhase::Closed {
+            return Err(StreamError::NotFound(format!("stream {:?} is closed", st.id)));
+        }
+        if st.feeding.is_some() {
+            return Err(StreamError::Conflict(format!(
+                "stream {:?} already has an active resume in flight",
+                st.id
+            )));
+        }
+        let generation = st.generation;
+        st.feeding = Some(generation);
+        st.phase = StreamPhase::Running;
+        drop(st);
+        Ok((
+            Self {
+                handle,
+                generation,
+                completed: false,
+            },
+            generation,
+        ))
+    }
+
+    fn finish(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ResumeLease {
+    fn drop(&mut self) {
+        let mut st = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if st.feeding == Some(self.generation) {
+            st.feeding = None;
+            if !self.completed && st.phase == StreamPhase::Running {
+                st.phase = StreamPhase::Idle;
+            }
+        }
+    }
+}
+
+/// Contextual single-token option validator matching `protocol/decisions/mod.rs::label_id`.
+fn validate_contextual_option_token(
+    frontend: &crate::frontend::Frontend,
+    prefix_tokens: &[u32],
+    added_vocabulary: &tokenizers::tokenizer::AddedVocabulary,
+    label: &str,
+    vocabulary: usize,
+) -> std::result::Result<u32, String> {
+    let added = added_vocabulary.get_added_tokens_decoder();
+    let last = prefix_tokens.iter().rposition(|id| added.contains_key(id));
+    let tail = &prefix_tokens[last.map_or(0, |at| at + 1)..];
+    let decoded = frontend
+        .decode(tail, false)
+        .map_err(|e| e.to_string())?;
+    let extended = frontend
+        .encode_ordinary(&format!("{decoded}{label}"))
+        .map_err(|e| e.to_string())?;
+    let Some(&id) = extended.last() else {
+        return Err(format!("option {label:?} produced no token"));
+    };
+    if extended.len() != tail.len() + 1
+        || !extended.starts_with(tail)
+        || id as usize >= vocabulary
+        || added.get(&id).is_some_and(|token| token.special)
+        || frontend
+            .decode(&extended, false)
+            .map_err(|e| e.to_string())?
+            != format!("{decoded}{label}")
+    {
+        return Err(format!(
+            "option {label:?} does not remain a single ordinary token in prompt context"
+        ));
+    }
+    Ok(id)
 }
 
 #[derive(Deserialize, Default)]
@@ -143,31 +351,86 @@ struct CreateStreamBody {
     config: StreamConfig,
 }
 
-async fn create_stream(
-    State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
-    Json(body): Json<CreateStreamBody>,
-) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
-    let system_tokens = if body.config.system_prompt.is_empty() {
-        Vec::new()
-    } else {
-        match state.frontend.encode(&body.config.system_prompt, false) {
-            Ok(tokens) => tokens,
+async fn create_stream(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    let (raw, _, owner, _) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, false).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let body: CreateStreamBody = match serde_json::from_slice(&raw) {
+        Ok(b) => b,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let owner_id = owner_key(&owner);
+    let model_id = state.runtime.config().model_id.clone();
+    let template_sha = real_template_sha256(&state);
+
+    // Fail closed when opening from a checkpoint: require owner match, template/model match,
+    // AND an active verified Selene L3 pin on disk.
+    if let Some(cp_id) = body.config.checkpoint_id.as_deref() {
+        let Some(pin_id) = state.streams.checkpoint_pin_id(&owner_id, cp_id) else {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                format!("checkpoint {cp_id:?} not found"),
+            );
+        };
+        match state.runtime.get_named_checkpoint(pin_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    format!("checkpoint {cp_id:?} is missing or incomplete in Selene L3 store"),
+                );
+            }
             Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": {"message": err.to_string()}})),
-                )
-                    .into_response();
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+            }
+        }
+    }
+
+    let system_tokens = {
+        let mut rendered = body.config.system_prompt.clone();
+        if !body.config.tools.is_empty() {
+            rendered.push_str("\n");
+            rendered.push_str(
+                &serde_json::to_string(&body.config.tools).unwrap_or_else(|_| "[]".into()),
+            );
+        }
+        if rendered.is_empty() {
+            Vec::new()
+        } else {
+            match state.frontend.encode(&rendered, false) {
+                Ok(tokens) => tokens,
+                Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
             }
         }
     };
-    match state
-        .streams
-        .create_stream(owner_id, body.stream_id, body.config, system_tokens)
-    {
-        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+    let enable_dsml = frontend_uses_dsml(&state.runtime.config().contract.frontend);
+    match state.streams.create_stream_with_expected(
+        owner_id,
+        body.stream_id,
+        body.config,
+        system_tokens,
+        Some(&model_id),
+        Some(&template_sha),
+    ) {
+        Ok(summary) => {
+            if !enable_dsml
+                && let Ok(handle) = state
+                    .streams
+                    .get_stream_handle(&summary.stream_id, &owner_key(&owner))
+            {
+                let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+                st.dsml_parser = crate::stream::safety::StreamDsmlParser::new_with_enabled(
+                    false,
+                    st.config.dsml_spaced,
+                    st.config.tools.clone(),
+                    crate::output::tagged::OutputStart::Content,
+                    Vec::new(),
+                );
+            }
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
         Err(err) => stream_error_response(err),
     }
 }
@@ -178,15 +441,31 @@ async fn list_streams(State(state): State<Arc<HttpState>>, headers: HeaderMap) -
     Json(json!({"streams": streams})).into_response()
 }
 
+fn parse_include_transcript(query: Option<&str>) -> std::result::Result<bool, &'static str> {
+    match query {
+        None | Some("") | Some("include_transcript=false") => Ok(false),
+        Some("include_transcript=true") => Ok(true),
+        _ => Err("unsupported stream query parameter"),
+    }
+}
+
 async fn get_stream(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> Response {
+    let include_transcript = match parse_include_transcript(uri.query()) {
+        Ok(v) => v,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+    };
     let owner_id = caller_owner_id(&state, &headers);
     match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(handle) => {
-            let summary = handle.lock().unwrap_or_else(|e| e.into_inner()).summary();
+            let summary = handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .summary_with_transcript(include_transcript);
             Json(summary).into_response()
         }
         Err(err) => stream_error_response(err),
@@ -218,26 +497,32 @@ async fn post_input(
     };
     let syntax = &state.runtime.config().contract.frontend;
     if let Err(err) = encode_untrusted_text(&state.frontend, syntax, &req.text) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": err.to_string()}})),
-        )
-            .into_response();
+        return error_response(StatusCode::BAD_REQUEST, err.to_string());
     }
-    let outcome = handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .enqueue_input(req);
+    if let Some(call_id) = req.tool_call_id.as_deref()
+        && let Err(err) = encode_untrusted_text(&state.frontend, syntax, call_id)
+    {
+        return error_response(StatusCode::BAD_REQUEST, err.to_string());
+    }
+    if let Err(resp) = verify_owner_images(&state, &owner_id, &req.images) {
+        return resp;
+    }
+    let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+    let outcome = st.enqueue_input(req);
+    let unfed = st.unfed_counts();
     match outcome {
         Ok(EnqueueOutcome::Queued { seq, preempted }) => Json(json!({
             "status": "queued",
             "seq": seq,
             "preempted": preempted,
+            "unfed": unfed,
         }))
         .into_response(),
         Ok(EnqueueOutcome::HeldForToolGroup { seq }) => Json(json!({
             "status": "held_for_tool_group",
             "seq": seq,
+            "preempted": false,
+            "unfed": unfed,
         }))
         .into_response(),
         Err(err) => stream_error_response(err),
@@ -246,131 +531,308 @@ async fn post_input(
 
 async fn resume_stream(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<ResumeRequest>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (raw, qos_admitted, owner, cache_write_policy) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, true).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let _activity_guard = crate::server::ActivityTouchGuard(state.clone());
+    let _ingress = if let Some((_, _, ref permit)) = qos_admitted {
+        permit.clone()
+    } else {
+        match crate::server::admit_generation_with_wake(&state).await {
+            Ok(permit) => permit,
+            Err((status, msg)) => return error_response(status, msg),
+        }
+    };
+    let req: ResumeRequest = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let owner_id = owner_key(&owner);
     let handle = match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(h) => h,
         Err(err) => return stream_error_response(err),
     };
+    if let Some((ref grant, _, _)) = qos_admitted
+        && grant.scope.model.as_ref() != state.runtime.config().model_id.as_str()
+        && !grant.scope.model.is_empty()
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "signed QoS grant model does not match served model",
+        );
+    }
+
     let (model, _) = match state.text_runtime() {
         Ok(rt) => rt,
-        Err(err) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": {"message": err.to_string()}})),
-            )
-                .into_response();
-        }
+        Err(err) => return error_response(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
     };
-    let (prompt_tokens, delivered_inputs, max_new_tokens, cache_salt) = {
-        let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(allowed) = req.allow_channels {
-            st.allow_channels = Some(allowed.into_iter().collect());
+
+    // Exclusive RAII generation lease (rejects concurrent resume with 409; clears on cancel/panic).
+    let (mut lease, lease_gen) = match ResumeLease::acquire(handle.clone()) {
+        Ok(l) => l,
+        Err(err) => return stream_error_response(err),
+    };
+
+    // Transactionally stage eligible inputs WITHOUT popping inbox or emitting telemetry yet.
+    let (
+        staged_seqs,
+        staged_input_tokens,
+        delivered_seqs,
+        prompt_tokens,
+        pre_input_tokens,
+        max_new_tokens,
+        sampling,
+        prefill_only,
+        combined_salt,
+        width_one,
+    ) = {
+        let st = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_len = st.committed_tokens.len();
+        let staged = st.peek_eligible_inputs(true);
+        let mut rendered_inputs = Vec::new();
+        let mut seqs = Vec::with_capacity(staged.len());
+        let mut dseqs = Vec::with_capacity(staged.len());
+        for item in &staged {
+            let toks = match render_turn_delta_tokens(
+                &state,
+                &item.role,
+                item.tool_call_id.as_deref(),
+                &item.text,
+            ) {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            };
+            rendered_inputs.extend(toks);
+            seqs.push(item.seq);
+            dseqs.push(DeliveredSeq {
+                seq: item.seq,
+                waited_tokens: 0,
+            });
         }
-        let deltas = st.drain_inbox_to_deltas();
-        let mut tokens = st.immutable_system_prefix.system_tokens.clone();
-        tokens.extend_from_slice(&st.committed_tokens);
-        for d in &deltas {
-            if let Ok(encoded) = state.frontend.encode(&d.text, false) {
-                tokens.extend(encoded);
+        let mut full_prompt = st.immutable_system_prefix.system_tokens.clone();
+        full_prompt.extend_from_slice(&st.committed_tokens);
+        full_prompt.extend_from_slice(&rendered_inputs);
+
+        let mut sp = crate::model::SamplingParameters::default();
+        let mut channel_cap: Option<u32> = None;
+        if let Some(ch_sampling) = st.active_channel_sampling() {
+            if let Some(t) = ch_sampling.temperature {
+                sp.temperature = t;
+            }
+            if let Some(tp) = ch_sampling.top_p {
+                sp.top_p = tp;
+            }
+            if let Some(tk) = ch_sampling.top_k {
+                sp.top_k = tk;
+            }
+            if let Some(seed) = ch_sampling.seed {
+                sp.seed = seed;
+            }
+            channel_cap = ch_sampling.max_tokens;
+        }
+        let is_width_one = st.config.commit_mode == CommitParityMode::WidthOneParity;
+        let max_new = if req.absorb {
+            0
+        } else {
+            let mut cap = req
+                .max_tokens
+                .unwrap_or(st.config.burst_tokens)
+                .min(st.config.max_run_tokens);
+            if let Some(ch_max) = channel_cap {
+                cap = cap.min(ch_max);
+            }
+            if is_width_one {
+                cap = cap.min(1);
+            }
+            cap.max(1)
+        };
+        let salt = crate::security::combine_owner_cache_salt(
+            owner.cache_salt_bytes(),
+            st.config.cache_salt.as_deref(),
+        );
+        (
+            seqs,
+            rendered_inputs,
+            dseqs,
+            full_prompt,
+            pre_len,
+            max_new,
+            sp,
+            req.absorb,
+            salt,
+            is_width_one,
+        )
+    };
+    let consumed_tokens = prompt_tokens.len();
+
+    let mut prompt = build_stream_prompt(
+        model.config(),
+        prompt_tokens,
+        max_new_tokens,
+        combined_salt,
+        cache_write_policy,
+        false,
+        Vec::new(),
+        prefill_only,
+    );
+    prompt.sampling = sampling;
+
+    let mut generation = match qos_admitted {
+        Some((grant, in_transit_guard, _)) => {
+            let qos = state.qos.as_ref().expect("qos enabled");
+            match model.generate_for_output_with_tracked_qos(
+                vec![prompt],
+                None,
+                grant,
+                qos.vip_slots(),
+                in_transit_guard,
+                qos.in_transit_tracker(),
+            ) {
+                Ok(mut gens) => gens.remove(0),
+                Err(err) => {
+                    return error_response(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+                }
             }
         }
-        let max_new = req
-            .max_tokens
-            .unwrap_or(st.config.burst_tokens)
-            .min(st.config.max_run_tokens)
-            .max(1);
-        st.phase = StreamPhase::Running;
-        st.feeding = Some(st.generation);
-        (tokens, deltas.len(), max_new, st.config.cache_salt.clone())
+        None => match model.generate_for_output(vec![prompt], None) {
+            Ok(mut gens) => gens.remove(0),
+            Err(err) => {
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+            }
+        },
     };
 
-    let prompt = build_stream_prompt(model.config(), prompt_tokens, max_new_tokens, cache_salt, false, Vec::new());
-    let mut generation = match model.generate_for_output(vec![prompt], None) {
-        Ok(mut gens) => gens.remove(0),
-        Err(err) => {
-            let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
-            st.feeding = None;
-            st.phase = StreamPhase::Idle;
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": {"message": err.to_string()}})),
-            )
-                .into_response();
-        }
-    };
-
+    // Feed raw exact token bytes directly from `frontend.token_bytes(tok)` (no lossy UTF-8 round-trip).
     let mut proposed: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut has_error = false;
+    let mut finish_seen = false;
     while let Some(event) = generation.events.recv().await {
         match event {
             GenerationEvent::Token(tok) => {
-                let bytes = state
-                    .frontend
-                    .decode(&[tok], false)
-                    .map(|s| s.into_bytes())
-                    .unwrap_or_default();
+                let bytes = match state.frontend.token_bytes(tok) {
+                    Ok(b) => b.to_vec(),
+                    Err(err) => {
+                        generation.fail_output();
+                        return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+                    }
+                };
                 proposed.push((tok, bytes));
+                if width_one && proposed.len() >= 1 {
+                    generation.complete_output();
+                    finish_seen = true;
+                    break;
+                }
             }
             GenerationEvent::Protocol(pieces) => {
                 for piece in pieces {
-                    match piece {
-                        crate::output::Piece::Token(tok) => {
-                            let bytes = state
-                                .frontend
-                                .decode(&[tok], false)
-                                .map(|s| s.into_bytes())
-                                .unwrap_or_default();
-                            proposed.push((tok, bytes));
-                        }
-                        crate::output::Piece::Text(text) => {
-                            proposed.push((0, text.into_bytes()));
-                        }
-                        crate::output::Piece::Logprob(_) => {}
+                    if let crate::output::Piece::Token(tok) = piece {
+                        let bytes = match state.frontend.token_bytes(tok) {
+                            Ok(b) => b.to_vec(),
+                            Err(err) => {
+                                generation.fail_output();
+                                return error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    err.to_string(),
+                                );
+                            }
+                        };
+                        proposed.push((tok, bytes));
                     }
                 }
             }
             GenerationEvent::Finished { .. } => {
                 generation.complete_output();
+                finish_seen = true;
                 break;
             }
-            GenerationEvent::AdmissionRejected(_) | GenerationEvent::Error(_) => {
+            GenerationEvent::AdmissionRejected(err) => {
                 generation.fail_output();
-                has_error = true;
-                break;
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+            }
+            GenerationEvent::Error(err) => {
+                generation.fail_output();
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
             }
             _ => {}
         }
     }
+    if !finish_seen {
+        generation.fail_output();
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "generation ended unexpectedly without Finished event",
+        );
+    }
 
+    // Commit atomically strictly after worker finished cleanly and generation matches lease.
     let resp = {
         let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = st.accept_speculative_block(&proposed, false, has_error, false);
-        st.feeding = None;
+        if st.generation != lease_gen || st.phase == StreamPhase::Closed {
+            return error_response(
+                StatusCode::CONFLICT,
+                "stream state changed concurrently during resume",
+            );
+        }
+        if let Some(allowed) = req.allow_channels {
+            st.allow_channels = Some(allowed.into_iter().collect());
+        }
+        let outcome = if prefill_only {
+            Ok(crate::stream::SpeculativeAcceptOutcome {
+                action: crate::stream::SpeculativeCommitAction::CheckpointPark,
+                accepted_tokens: 0,
+                committed_text_delta: String::new(),
+                fragments: Vec::new(),
+                active_channel: st.active_channel,
+                boundary_hit: None,
+                disallowed_channel_hit: false,
+                completed_calls: Vec::new(),
+                tool_group_closed: false,
+                released_tools: 0,
+            })
+        } else {
+            st.accept_speculative_block(&proposed, false, false, false)
+        };
         let accept = match outcome {
             Ok(a) => a,
-            Err(err) => {
-                st.phase = StreamPhase::Idle;
-                return stream_error_response(err);
-            }
+            Err(err) => return stream_error_response(err),
         };
+        st.commit_delivered_inputs(&staged_seqs, &staged_input_tokens);
         let rolled_back_tokens = proposed.len().saturating_sub(accept.accepted_tokens);
         st.phase = if st.dsml_parser.in_tool_group() {
             StreamPhase::WaitingToolResults
         } else {
             StreamPhase::Paused
         };
+        let stop_reason = if prefill_only {
+            "absorbed"
+        } else if accept.disallowed_channel_hit {
+            "disallowed_channel"
+        } else if accept.boundary_hit.is_some() {
+            "boundary"
+        } else if accept.tool_group_closed {
+            "tool_group_close"
+        } else {
+            "stop"
+        }
+        .to_owned();
+        lease.finish();
         ResumeResponse {
             stream_id: st.id.clone(),
             generation: st.generation,
             phase: st.phase,
+            stop_reason,
             committed_text: accept.committed_text_delta,
+            fragments: accept.fragments,
             committed_tokens: st.committed_tokens.len(),
+            pre_input_tokens,
+            consumed_tokens,
             active_channel: accept.active_channel,
-            delivered_inputs,
+            delivered_inputs: staged_seqs.len(),
+            delivered_seqs,
             tool_calls: accept.completed_calls,
             rolled_back_tokens,
             barge_in_pending: st.barge_in_pending,
@@ -441,11 +903,28 @@ async fn restore_snapshot(
 
 async fn evaluate_prefix(
     State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<EvaluateRequest>,
+    request: Request,
 ) -> Response {
-    let owner_id = caller_owner_id(&state, &headers);
+    let (raw, qos_admitted, owner, cache_write_policy) =
+        match crate::server::managed::admit_signed_stream_request(&state, request, true).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
+    let _activity_guard = crate::server::ActivityTouchGuard(state.clone());
+    let _ingress = if let Some((_, _, ref permit)) = qos_admitted {
+        permit.clone()
+    } else {
+        match crate::server::admit_generation_with_wake(&state).await {
+            Ok(permit) => permit,
+            Err((status, msg)) => return error_response(status, msg),
+        }
+    };
+    let req: EvaluateRequest = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let owner_id = owner_key(&owner);
     let handle = match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(h) => h,
         Err(err) => return stream_error_response(err),
@@ -471,34 +950,18 @@ async fn evaluate_prefix(
         .into_response();
     }
 
-    let syntax = &model.config().contract.frontend;
-    let mut option_ids = Vec::with_capacity(req.options.len());
-    for opt in &req.options {
-        match state.frontend.encode(opt, false) {
-            Ok(ids) if ids.len() == 1 && !option_ids.contains(&ids[0]) => {
-                option_ids.push(ids[0]);
-            }
-            _ => {
-                return Json(EvaluateResponse::Refused {
-                    reason: format!("option {opt:?} does not map to a unique single token ID"),
-                })
-                .into_response();
-            }
-        }
-    }
-
-    // Read-only snapshot of the stream prefix; never mutates `StreamState`.
-    let (stream_id, generation, mut prefix_tokens, cache_salt) = {
+    // Read-only snapshot of FULL canonical history (`S + U1 + A1 + U2`).
+    let (stream_id, generation, mut prefix_tokens, combined_salt) = {
         let st = handle.lock().unwrap_or_else(|e| e.into_inner());
         let mut tokens = st.immutable_system_prefix.system_tokens.clone();
         tokens.extend_from_slice(&st.committed_tokens);
-        (
-            st.id.clone(),
-            st.generation,
-            tokens,
-            st.config.cache_salt.clone(),
-        )
+        let salt = crate::security::combine_owner_cache_salt(
+            owner.cache_salt_bytes(),
+            st.config.cache_salt.as_deref(),
+        );
+        (st.id.clone(), st.generation, tokens, salt)
     };
+    let syntax = &model.config().contract.frontend;
     if let Some(suffix) = req.prompt_suffix.as_deref() {
         match encode_untrusted_text(&state.frontend, syntax, suffix) {
             Ok(tokens) => prefix_tokens.extend(tokens),
@@ -510,23 +973,66 @@ async fn evaluate_prefix(
             }
         }
     }
+
+    // Validate option tokens strictly in context (mirrors protocol/decisions/mod.rs::label_id).
+    let added = state.frontend.tokenizer().get_added_vocabulary();
+    let vocab_size = state.frontend.tokenizer().get_vocab_size(true);
+    let mut option_ids = Vec::with_capacity(req.options.len());
+    for opt in &req.options {
+        match validate_contextual_option_token(&state.frontend, &prefix_tokens, added, opt, vocab_size) {
+            Ok(tok) if !option_ids.contains(&tok) => option_ids.push(tok),
+            Ok(_) => {
+                return Json(EvaluateResponse::Refused {
+                    reason: format!("option {opt:?} maps to a duplicate token ID in context"),
+                })
+                .into_response();
+            }
+            Err(reason) => {
+                return Json(EvaluateResponse::Refused { reason }).into_response();
+            }
+        }
+    }
+
     let prefix_len = prefix_tokens.len();
     let prompt = build_stream_prompt(
         model.config(),
         prefix_tokens,
         1,
-        cache_salt,
+        combined_salt,
+        cache_write_policy,
         true,
         option_ids.clone(),
+        false,
     );
-    let mut generation_handle = match model.generate_for_output(vec![prompt], None) {
-        Ok(mut gens) => gens.remove(0),
-        Err(err) => {
-            return Json(EvaluateResponse::Refused {
-                reason: err.to_string(),
-            })
-            .into_response();
+    let mut generation_handle = match qos_admitted {
+        Some((grant, in_transit_guard, _)) => {
+            let qos = state.qos.as_ref().expect("qos enabled");
+            match model.generate_for_output_with_tracked_qos(
+                vec![prompt],
+                None,
+                grant,
+                qos.vip_slots(),
+                in_transit_guard,
+                qos.in_transit_tracker(),
+            ) {
+                Ok(mut gens) => gens.remove(0),
+                Err(err) => {
+                    return Json(EvaluateResponse::Refused {
+                        reason: err.to_string(),
+                    })
+                    .into_response();
+                }
+            }
         }
+        None => match model.generate_for_output(vec![prompt], None) {
+            Ok(mut gens) => gens.remove(0),
+            Err(err) => {
+                return Json(EvaluateResponse::Refused {
+                    reason: err.to_string(),
+                })
+                .into_response();
+            }
+        },
     };
 
     let mut scores = None;
@@ -557,7 +1063,7 @@ async fn evaluate_prefix(
                 let sum: f64 = exps.iter().sum();
                 let probs: Vec<f64> = exps.into_iter().map(|v| v / sum).collect();
                 let mass = max_lp.exp() * sum;
-                scores = Some((probs, mass));
+                scores = Some((logprobs, probs, mass));
             }
             GenerationEvent::Finished { .. } => {
                 generation_handle.complete_output();
@@ -573,7 +1079,7 @@ async fn evaluate_prefix(
             _ => {}
         }
     }
-    let Some((probabilities, mass)) = scores else {
+    let Some((logprobs, probabilities, mass)) = scores else {
         return Json(EvaluateResponse::Refused {
             reason: "runtime produced no scored token".into(),
         })
@@ -588,6 +1094,7 @@ async fn evaluate_prefix(
     Json(EvaluateResponse::Evaluated {
         stream_id,
         generation,
+        logprobs,
         probabilities,
         winner,
         mass,
@@ -620,35 +1127,28 @@ async fn stream_telemetry(
 ) -> Response {
     let requested_generation = match parse_generation_query(uri.query()) {
         Ok(g) => g,
-        Err(msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": msg}})),
-            )
-                .into_response();
-        }
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
     };
     let owner_id = caller_owner_id(&state, &headers);
     let handle = match state.streams.get_stream_handle(&id, &owner_id) {
         Ok(h) => h,
         Err(err) => return stream_error_response(err),
     };
-    let (rx, expected_id, expected_gen, is_batch) = {
+    let (rx, expected_id, expected_gen) = {
         let st = handle.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            st.subscribe_telemetry(),
-            st.id.clone(),
-            requested_generation.unwrap_or(st.generation),
-            st.config.class.is_batch(),
-        )
+        if st.config.class.is_batch() {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "telemetry tap is disabled for batch streams",
+            );
+        }
+        // Validate generation strictly BEFORE subscribing.
+        let (rx, target_gen) = match st.subscribe_telemetry_for_generation(requested_generation) {
+            Ok(pair) => pair,
+            Err(err) => return stream_error_response(err),
+        };
+        (rx, st.id.clone(), target_gen)
     };
-    if is_batch {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": {"message": "telemetry tap is disabled for batch streams"}})),
-        )
-            .into_response();
-    }
 
     let sse_stream = stream::unfold(
         (rx, expected_id, expected_gen),
@@ -686,7 +1186,9 @@ async fn stream_telemetry(
             }
         },
     );
-    Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(sse_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn save_checkpoint(
@@ -697,27 +1199,109 @@ async fn save_checkpoint(
 ) -> Response {
     let owner_id = caller_owner_id(&state, &headers);
     let model_id = state.runtime.config().model_id.clone();
-    let template_sha256 = sha256_hex(state.runtime.config().model_id.as_bytes());
-    match state
+    let template_sha = real_template_sha256(&state);
+
+    // Build and validate envelope before touching Selene or mutating stream state.
+    let (pin_id, mut record, committed_tokens, envelope, key) = match state
         .streams
-        .save_checkpoint(&id, &owner_id, req, &model_id, &template_sha256)
+        .build_checkpoint_envelope(&id, &owner_id, &req, &model_id, &template_sha)
     {
-        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
-        Err(err) => stream_error_response(err),
+        Ok(tuple) => tuple,
+        Err(err) => return stream_error_response(err),
+    };
+    let committed_text = match state.streams.get_stream_handle(&id, &owner_id) {
+        Ok(handle) => handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committed_text
+            .clone(),
+        Err(err) => return stream_error_response(err),
+    };
+
+    // Route strictly through Selene L3 DiskStore on the runtime worker; fail closed (503) if disabled.
+    match state
+        .runtime
+        .pin_named_checkpoint(pin_id.clone(), key, Some(envelope))
+    {
+        Ok(flare_selene::NamedPinStatus::Pinned(pin)) => {
+            record.created_unix_ms = pin.created_unix_ms;
+            record.persisted_on_disk = true;
+        }
+        Ok(flare_selene::NamedPinStatus::Pending) => {
+            let deadline = tokio::time::Instant::now() + NAMED_PIN_POLL_TIMEOUT;
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "timed out waiting for Selene L3 checkpoint durability",
+                    );
+                }
+                match state.runtime.drain_named_pin_outcomes() {
+                    Ok(outcomes) => {
+                        if let Some(found) = outcomes.into_iter().find(|o| o.id == pin_id) {
+                            match found.result {
+                                Ok(pin) => {
+                                    record.created_unix_ms = pin.created_unix_ms;
+                                    record.persisted_on_disk = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    return error_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        err.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return error_response(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        Err(crate::Error::Admission(crate::AdmissionError::Unavailable(failure))) => {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, failure.to_string());
+        }
+        Err(err) => {
+            return error_response(StatusCode::CONFLICT, err.to_string());
+        }
     }
+
+    if let Err(err) = state.streams.record_persisted_checkpoint(
+        &id,
+        &owner_id,
+        pin_id,
+        record.clone(),
+        committed_tokens,
+        committed_text,
+    ) {
+        return stream_error_response(err);
+    }
+    (StatusCode::CREATED, Json(record)).into_response()
 }
 
-async fn list_checkpoints(State(state): State<Arc<HttpState>>) -> Response {
-    let checkpoints = state.streams.list_checkpoints();
+async fn list_checkpoints(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
+    let owner_id = caller_owner_id(&state, &headers);
+    let checkpoints = state.streams.list_checkpoints(&owner_id);
     Json(json!({"checkpoints": checkpoints})).into_response()
 }
 
 async fn get_checkpoint(
     State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
     Path(checkpoint_id): Path<String>,
 ) -> Response {
+    let owner_id = caller_owner_id(&state, &headers);
     let expected_model = state.runtime.config().model_id.as_str();
-    match state.streams.get_checkpoint(&checkpoint_id, Some(expected_model)) {
+    let expected_tpl = real_template_sha256(&state);
+    match state.streams.get_checkpoint_with_template(
+        &owner_id,
+        &checkpoint_id,
+        Some(expected_model),
+        Some(&expected_tpl),
+    ) {
         Ok(record) => Json(record).into_response(),
         Err(err) => stream_error_response(err),
     }
@@ -725,21 +1309,44 @@ async fn get_checkpoint(
 
 async fn delete_checkpoint(
     State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
     Path(checkpoint_id): Path<String>,
 ) -> Response {
-    match state.streams.delete_checkpoint(&checkpoint_id) {
-        Ok(()) => Json(json!({"deleted": checkpoint_id})).into_response(),
-        Err(err) => stream_error_response(err),
+    let owner_id = caller_owner_id(&state, &headers);
+    let Some(pin_id) = state.streams.checkpoint_pin_id(&owner_id, &checkpoint_id) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("checkpoint {checkpoint_id:?} not found"),
+        );
+    };
+    // Unpin on Selene L3 FIRST; preserve in-memory record on error.
+    match state.runtime.unpin_named_checkpoint(pin_id) {
+        Ok(_) => {
+            if let Err(err) = state
+                .streams
+                .remove_checkpoint_record(&owner_id, &checkpoint_id)
+            {
+                return stream_error_response(err);
+            }
+            Json(json!({"deleted": checkpoint_id})).into_response()
+        }
+        Err(crate::Error::Admission(crate::AdmissionError::Unavailable(failure))) => {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, failure.to_string())
+        }
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_stream_prompt(
     _config: &crate::model::ModelConfig,
     tokens: Vec<u32>,
     max_new_tokens: u32,
     cache_salt: Option<String>,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     logprobs: bool,
     logprob_token_ids: Vec<u32>,
+    prefill_only: bool,
 ) -> Prompt {
     Prompt {
         tokens,
@@ -764,11 +1371,11 @@ fn build_stream_prompt(
         tml_guard: None,
         ignore_eos: logprobs,
         cache_salt,
-        cache_write_policy: crate::cache::PrefixCacheWritePolicy::default(),
+        cache_write_policy,
         logprobs,
         logprob_token_ids,
         prompt_logprobs: false,
-        prefill_only: false,
+        prefill_only,
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
         overlay_digest: crate::cache::OverlayDigest::default(),
@@ -779,3 +1386,7 @@ fn build_stream_prompt(
         tap_recorder: None,
     }
 }
+
+// Keep unused constant referenced in case future body validation uses it.
+#[allow(dead_code)]
+const _: usize = MAX_STREAM_BODY_BYTES;

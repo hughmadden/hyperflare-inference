@@ -18,18 +18,19 @@ pub mod types;
 
 pub use engine::{
     EnqueueOutcome, ImmutableSystemPrefix, SpeculativeAcceptOutcome, SpeculativeCommitAction,
-    StreamError, StreamManager, StreamState, decide_stream_commit,
+    StreamError, StreamManager, StreamState, decide_stream_commit, namespaced_pin_id,
 };
 pub use safety::{
     DsmlStreamEvent, IMAGE_PLACEHOLDER_TOKEN_ID, StreamDsmlParser, StreamUtf8Decoder,
-    collect_forbidden_control_tokens, encode_untrusted_text, validate_untrusted_text_lexical,
-    validate_untrusted_tokens,
+    collect_forbidden_control_tokens, encode_untrusted_text, frontend_uses_dsml,
+    validate_untrusted_text_lexical, validate_untrusted_tokens,
 };
 pub use types::{
     Channel, ChannelMarkerConfig, ChannelSampling, CheckpointRecord, CheckpointSaveRequest, Class,
-    CommitParityMode, Delivery, EvaluateRequest, EvaluateResponse, ForkRequest, ResumeRequest,
-    ResumeResponse, StreamConfig, StreamInputRequest, StreamPhase, StreamSnapshot, StreamSummary,
-    TelemetryEvent, TelemetryEventKind, UnfedCounts, validate_stream_id,
+    CommitParityMode, DeliveredSeq, Delivery, EvaluateRequest, EvaluateResponse, ForkRequest,
+    ResumeRequest, ResumeResponse, StreamConfig, StreamFragment, StreamInputRequest, StreamPhase,
+    StreamSnapshot, StreamSummary, TelemetryEvent, TelemetryEventKind, UnfedCounts,
+    validate_stream_id,
 };
 
 #[cfg(test)]

@@ -1798,6 +1798,7 @@ mod tests {
         pwire::DeploymentBody {
             deployment_id: id.into(),
             architecture: vec![12, 0],
+            rank_architectures: vec![],
             tensor_parallel: tp,
             contract: Some(rwire::ServingContract {
                 model_id: "test-org/toy-model".into(),

@@ -4195,8 +4195,11 @@ impl NativeModel {
                 .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
         });
         let raw_page_tokens = self.server_config["page_tokens"].as_u64().unwrap_or(0);
+        let is_compute_peer = self.cluster().is_some_and(|c| {
+            c.topology == super::protobuf::wire::ClusterTopology::TopologyHubSpoke && c.rank != 0
+        });
         let zero_kv = !has_kv_planes && raw_page_tokens == 0 && contract.cache.page_tokens == 0;
-        if zero_kv {
+        if zero_kv && !is_compute_peer {
             if options.prefix_cache.enabled()
                 || options.prefix_cache.compression != crate::offload::KvCompression::Off
             {

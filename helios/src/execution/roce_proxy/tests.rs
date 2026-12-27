@@ -833,7 +833,8 @@ impl Drop for MockCluster {
 #[test]
 fn layout_and_blob_constants_match_abi_14_and_15() {
     assert_eq!(ROCE_ABI_VERSION_V14, 14);
-    assert_eq!(ROCE_ABI_VERSION, 15);
+    assert_eq!(super::abi::ROCE_ABI_VERSION_V15, 15);
+    assert_eq!(ROCE_ABI_VERSION, 16);
     assert_eq!(ROCE_CTRL_BYTES_V14, 4096);
     assert_eq!(ROCE_CTRL_BYTES_V15, 8192);
     assert_eq!(ROCE_CTRL_BYTES, 8192);
@@ -853,7 +854,13 @@ fn layout_and_blob_constants_match_abi_14_and_15() {
     assert_eq!(abi15.ctrl_bytes(), 8192);
     assert_eq!(abi15.flag_bytes(), 8);
     assert_eq!(abi15.max_seq(), i64::MAX as u64);
-    for bad in [0, 8, 12, 13, 16, 17, u32::MAX] {
+    let abi16 = RoceSeqAbi::from_core_abi(16).unwrap();
+    assert_eq!(abi16, RoceSeqAbi::V16U64);
+    assert_eq!(abi16.wire_abi(), 16);
+    assert_eq!(abi16.ctrl_bytes(), 8192);
+    assert_eq!(abi16.flag_bytes(), 8);
+    assert_eq!(abi16.max_seq(), i64::MAX as u64);
+    for bad in [0, 8, 12, 13, 17, u32::MAX] {
         assert_eq!(RoceSeqAbi::from_core_abi(bad), None, "ABI {bad}");
     }
 
@@ -2565,12 +2572,22 @@ fn mr_isolation_excludes_send_ctrl_header_and_ring_outgoing_from_remote_write() 
             .mr_entry(blob.ring_rkey[0])
             .expect("exported ring rkey");
 
-        let (credit_off, ctrl_bytes) = match seq_abi {
-            RoceSeqAbi::V14U32 => (CTRL_CREDIT * 4, ROCE_CTRL_BYTES_V14 as usize),
-            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => (CTRL15_CREDIT, ROCE_CTRL_BYTES_V15 as usize),
+        let (credit_off, credit_bytes) = match seq_abi {
+            RoceSeqAbi::V14U32 => (
+                CTRL_CREDIT * 4,
+                seq_abi.ctrl_bytes() as usize - CTRL_CREDIT * 4,
+            ),
+            RoceSeqAbi::V15U64 => (
+                CTRL15_CREDIT,
+                seq_abi.ctrl_bytes() as usize - CTRL15_CREDIT,
+            ),
+            RoceSeqAbi::V16U64 => (
+                CTRL15_CREDIT,
+                super::abi::credit_array_bytes(seq_abi) as usize,
+            ),
         };
         let credit_start = base + layout.ctrl_off as usize + credit_off;
-        let credit_end = base + layout.ctrl_off as usize + ctrl_bytes;
+        let credit_end = credit_start + credit_bytes;
         let ring_base = blob.ring_addr as usize;
         let ring_remote_end = ring_base + ring_outgoing_offset(4, 0);
         let ring_total_end = ring_base + ring_bytes(4);
@@ -2620,9 +2637,14 @@ fn mr_isolation_excludes_send_ctrl_header_and_ring_outgoing_from_remote_write() 
             .expect("full local ring MR");
         assert_eq!(local_ring.1.access, IBV_ACCESS_LOCAL_WRITE);
 
-        // No remote-writable MR overlaps send buffers, ctrl header, pipe_send, or ring_outgoing.
+        // No remote-writable MR overlaps send buffers, ctrl header, ABI-16 local descriptors,
+        // pipe_send, or ring_outgoing.
         let mut excluded = vec![
             (base + layout.send_off as usize, credit_start),
+            (
+                credit_end,
+                base + layout.ctrl_off as usize + seq_abi.ctrl_bytes() as usize,
+            ),
             (ring_remote_end, ring_total_end),
         ];
         if pipe_bytes > 0 {
@@ -3167,7 +3189,7 @@ fn doorbell_rung_after_the_idle_loop_resumes_is_dispatched() {
         assert!(
             cluster.proxies[0]
                 .error()
-                .contains("unknown op kind 10 at seq 1"),
+                .contains("unknown op kind 99 at seq 1"),
             "{seq_abi:?}: {}",
             cluster.proxies[0].error()
         );
@@ -3514,7 +3536,7 @@ fn spawn_star_cluster(
         regions.push(AlignedRegion::new_zeroed(layout.total_bytes as usize));
         fabric.register_region_range(regions[r].as_ptr() as usize, layout.total_bytes as usize);
         let proxy = unsafe {
-            RoceProxy::create_with_backend_and_abi(
+            RoceProxy::create_with_backend_abi_and_star(
                 fabric.clone(),
                 seq_abi,
                 world,
@@ -3528,10 +3550,22 @@ fn spawn_star_cluster(
                 slot_bytes,
                 0,
                 0,
+                Some(0),
             )
         }
         .unwrap();
+        let expected_qps = if r == 0 {
+            (world - 1) * n_rail * 4
+        } else {
+            n_rail * 4
+        };
+        assert_eq!(
+            proxy.allocated_qp_count(),
+            expected_qps,
+            "star rank {r} must not allocate peer-to-peer QPs"
+        );
         proxy.enable_star(0).unwrap();
+        assert_eq!(proxy.allocated_qp_count(), expected_qps);
         proxies.push(proxy);
     }
     let mut all_blobs = Vec::with_capacity(world * ROCE_BLOB_BYTES);
@@ -3712,5 +3746,222 @@ fn hub_spoke_ops_rejected_on_v14_and_v15() {
         }
         let err = cluster.proxies[0].error();
         assert!(err.contains("ABI 16"), "unexpected error on {seq_abi:?}: {err}");
+    }
+}
+
+#[test]
+fn hub_spoke_unequal_peer_layout_and_oob_sets_abort() {
+    use super::abi::{
+        CTRL16_HUB_RANK, CTRL16_PEER_NBYTES, CTRL16_PEER_OFFSET, CTRL16_PROXY_ABORT,
+        KIND_HUB_SPOKE_SCATTER, ROCE_MAX_PEERS,
+    };
+    use super::PeerLayout;
+
+    let hub_slot = 8192u64;
+    let peer_slot = 4096u64;
+    let hub_layout = roce_layout_for_abi(RoceSeqAbi::V16U64, 2, hub_slot, 0, 0).unwrap();
+    let peer_layout = roce_layout_for_abi(RoceSeqAbi::V16U64, 2, peer_slot, 0, 0).unwrap();
+    let fabric = MockVerbs::new(false);
+    let mut regions = Vec::new();
+    let mut proxies = Vec::new();
+    for (r, lay, sb) in [(0usize, hub_layout, hub_slot), (1usize, peer_layout, peer_slot)] {
+        fabric.set_current_rank(r);
+        regions.push(AlignedRegion::new_zeroed(lay.total_bytes as usize));
+        fabric.register_region_range(regions[r].as_ptr() as usize, lay.total_bytes as usize);
+        let p = unsafe {
+            RoceProxy::create_with_backend_abi_and_star(
+                fabric.clone(),
+                RoceSeqAbi::V16U64,
+                2,
+                r,
+                &["mock0"],
+                &[0],
+                0,
+                4,
+                regions[r].as_mut_ptr(),
+                lay.total_bytes,
+                sb,
+                0,
+                0,
+                Some(0),
+            )
+        }
+        .unwrap();
+        proxies.push(p);
+    }
+    proxies[0]
+        .set_peer_layouts(&[
+            PeerLayout {
+                slot_bytes: hub_slot,
+                recv_off: hub_layout.recv_off,
+                flag_off: hub_layout.flag_off,
+                credit_off: hub_layout.ctrl_off + CTRL15_CREDIT as u64,
+                recv_region_len: hub_layout.total_bytes,
+            },
+            PeerLayout {
+                slot_bytes: peer_slot,
+                recv_off: peer_layout.recv_off,
+                flag_off: peer_layout.flag_off,
+                credit_off: peer_layout.ctrl_off + CTRL15_CREDIT as u64,
+                recv_region_len: peer_layout.total_bytes,
+            },
+        ])
+        .unwrap();
+    let mut blobs = Vec::new();
+    for p in &proxies {
+        blobs.extend_from_slice(&p.local_blob().unwrap());
+    }
+    for (r, p) in proxies.iter().enumerate() {
+        let routes = if r == 0 {
+            vec![-1, -1, 0, 0]
+        } else {
+            vec![0, 0, -1, -1]
+        };
+        p.connect(&blobs, &routes, 1).unwrap();
+        p.start().unwrap();
+    }
+
+    // Valid slice (2048 B at offset 2048) fits inside peer's 4096 B slot.
+    let seq1 = 1u64;
+    let slot1 = (seq1 & 1) as usize;
+    unsafe {
+        let send0 = (regions[0].as_ptr() as *mut u8)
+            .add((hub_layout.send_off + (slot1 as u64) * hub_slot + 2048) as usize);
+        std::slice::from_raw_parts_mut(send0, 2048).fill(0x3Cu8);
+        let ctrl0 = regions[0].as_ptr().add(hub_layout.ctrl_off as usize);
+        (&*(ctrl0.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL16_PEER_OFFSET + (slot1 * ROCE_MAX_PEERS + 1) * 8) as *const AtomicU64))
+            .store(2048, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL16_PEER_NBYTES + (slot1 * ROCE_MAX_PEERS + 1) * 4) as *const AtomicU32))
+            .store(2048, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SLOT_KIND + slot1 * 4) as *const AtomicU32))
+            .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SEQ) as *const AtomicU64)).store(seq1, Ordering::Release);
+    }
+    let flag_on_peer = peer_layout.flag_off + (slot1 as u64) * ROCE_FLAG_STRIDE;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    unsafe {
+        while (&*(regions[1].as_ptr().add(flag_on_peer as usize) as *const AtomicU64))
+            .load(Ordering::Acquire)
+            != seq1
+        {
+            assert!(Instant::now() < deadline, "valid unequal-slot scatter timed out");
+            std::thread::yield_now();
+        }
+        let recv1 = std::slice::from_raw_parts(
+            regions[1]
+                .as_ptr()
+                .add((peer_layout.recv_off + (slot1 as u64) * peer_slot + 2048) as usize),
+            2048,
+        );
+        assert!(recv1.iter().all(|&b| b == 0x3Cu8));
+    }
+
+    // OOB slice (6144 B fits hub's 8192 B slot, exceeds peer's 4096 B slot) MUST fail + set CTRL16_PROXY_ABORT.
+    let seq2 = 2u64;
+    let slot2 = (seq2 & 1) as usize;
+    unsafe {
+        let ctrl0 = regions[0].as_ptr().add(hub_layout.ctrl_off as usize);
+        (&*(ctrl0.add(CTRL16_PEER_OFFSET + (slot2 * ROCE_MAX_PEERS + 1) * 8) as *const AtomicU64))
+            .store(0, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL16_PEER_NBYTES + (slot2 * ROCE_MAX_PEERS + 1) * 4) as *const AtomicU32))
+            .store(6144, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SLOT_KIND + slot2 * 4) as *const AtomicU32))
+            .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+        (&*(ctrl0.add(CTRL15_SEQ) as *const AtomicU64)).store(seq2, Ordering::Release);
+    }
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while !proxies[0].failed() {
+        assert!(Instant::now() < deadline2, "OOB peer write did not fail proxy");
+        std::thread::yield_now();
+    }
+    let abort_word = unsafe {
+        (&*(regions[0]
+            .as_ptr()
+            .add(hub_layout.ctrl_off as usize + CTRL16_PROXY_ABORT) as *const AtomicU64))
+            .load(Ordering::Acquire)
+    };
+    assert_ne!(abort_word, 0, "CTRL16_PROXY_ABORT must be set on OOB destination write");
+    assert!(proxies[0].error().contains("out of bounds"));
+    for p in proxies {
+        p.stop();
+    }
+}
+
+#[test]
+fn hub_spoke_two_slot_credit_holds_seq3_until_release() {
+    use super::abi::{
+        CTRL16_HUB_RANK, CTRL16_PEER_NBYTES, CTRL16_PEER_OFFSET, KIND_HUB_SPOKE_SCATTER,
+        ROCE_MAX_PEERS,
+    };
+
+    let slot_bytes = 4096u64;
+    let (regions, proxies, layout) = spawn_star_cluster(RoceSeqAbi::V16U64, 2, 1, slot_bytes);
+    let wait_flag = |rank: usize, byte_off: u64, expected: u64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let atom = unsafe { &*(regions[rank].as_ptr().add(byte_off as usize) as *const AtomicU64) };
+        while atom.load(Ordering::Acquire) != expected {
+            for (r, p) in proxies.iter().enumerate() {
+                if p.failed() {
+                    panic!("rank {r} proxy failed: {}", p.error());
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for flag {expected}");
+            std::thread::yield_now();
+        }
+    };
+    let submit_scatter = |seq: u64, fill: u8| {
+        let slot = (seq & 1) as usize;
+        unsafe {
+            let send0 = (regions[0].as_ptr() as *mut u8)
+                .add((layout.send_off + (slot as u64) * slot_bytes) as usize);
+            std::slice::from_raw_parts_mut(send0, 1024).fill(fill);
+            let ctrl0 = regions[0].as_ptr().add(layout.ctrl_off as usize);
+            (&*(ctrl0.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+            (&*(ctrl0.add(CTRL16_PEER_OFFSET + (slot * ROCE_MAX_PEERS + 1) * 8) as *const AtomicU64))
+                .store(0, Ordering::Relaxed);
+            (&*(ctrl0.add(CTRL16_PEER_NBYTES + (slot * ROCE_MAX_PEERS + 1) * 4) as *const AtomicU32))
+                .store(1024, Ordering::Relaxed);
+            (&*(ctrl0.add(CTRL15_SLOT_KIND + slot * 4) as *const AtomicU32))
+                .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+            (&*(ctrl0.add(CTRL15_SEQ) as *const AtomicU64)).store(seq, Ordering::Release);
+        }
+    };
+
+    submit_scatter(1, 0x11);
+    wait_flag(1, layout.flag_off + ROCE_FLAG_STRIDE, 1);
+    submit_scatter(2, 0x22);
+    wait_flag(1, layout.flag_off, 2);
+
+    // Submit seq=3 (reuses slot 1) while peer 1 has NOT released credit >= 1.
+    submit_scatter(3, 0x33);
+    std::thread::sleep(Duration::from_millis(80));
+    unsafe {
+        let recv1_slot1 = std::slice::from_raw_parts(
+            regions[1]
+                .as_ptr()
+                .add((layout.recv_off + slot_bytes) as usize),
+            1024,
+        );
+        assert!(
+            recv1_slot1.iter().all(|&b| b == 0x11),
+            "seq=3 must NOT overwrite peer slot 1 before credit release"
+        );
+        // Release peer 1 local credit for seq=1 -> proxy forwards to hub -> seq=3 completes.
+        let credit1_off = layout.ctrl_off as usize + CTRL15_CREDIT + 8;
+        (&*(regions[1].as_ptr().add(credit1_off) as *const AtomicU64)).store(1, Ordering::Release);
+    }
+    wait_flag(1, layout.flag_off + ROCE_FLAG_STRIDE, 3);
+    unsafe {
+        let recv1_slot1 = std::slice::from_raw_parts(
+            regions[1]
+                .as_ptr()
+                .add((layout.recv_off + slot_bytes) as usize),
+            1024,
+        );
+        assert!(recv1_slot1.iter().all(|&b| b == 0x33));
+    }
+    for p in proxies {
+        p.stop();
     }
 }

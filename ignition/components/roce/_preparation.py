@@ -397,6 +397,10 @@ def query_from_runtime(
         "slots": runtime._layout.slots,
         "flag_stride": runtime._layout.flag_stride,
         "hca_count": runtime.rail_count,
+        "traffic_class": int(getattr(runtime, "traffic_class", 0)),
+        "link_speed_gbps": int(getattr(runtime, "link_speed_gbps", 0)),
+        "max_size": int(getattr(runtime, "max_size", 0)),
+        "pipe_bytes": int(getattr(runtime, "pipe_bytes", 0)),
         # Chunk-flag capacity of the two-shot path; 0 when the runtime has none.
         "pipe_chunks": runtime._layout.max_chunks if runtime.pipe_bytes else 0,
         # Chunk-flag capacity of the variable-length all-gather; 0 without one.

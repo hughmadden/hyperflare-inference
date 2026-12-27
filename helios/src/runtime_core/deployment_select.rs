@@ -909,29 +909,43 @@ impl DeploymentCapabilities {
         integrated: bool,
         options: &LoadOptions,
     ) -> Result<EngramHostPlan> {
+        let owns_shared = self.engram_owner_ranks.is_empty()
+            || selected_ranks
+                .iter()
+                .any(|rank| self.engram_owner_ranks.contains(&rank.rank));
+        let (base_w, base_s, base_st, base_pq) = if owns_shared {
+            (
+                self.engram.shared_weight_bytes,
+                self.engram.shared_scale_bytes,
+                self.engram.shared_staging_bytes,
+                self.engram.shared_prefetch_queue_bytes,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
         let weight_bytes = selected_ranks.iter().try_fold(
-            self.engram.shared_weight_bytes,
+            base_w,
             |acc, rank| {
                 acc.checked_add(rank.engram.weight_bytes)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
             },
         )?;
         let scale_bytes = selected_ranks.iter().try_fold(
-            self.engram.shared_scale_bytes,
+            base_s,
             |acc, rank| {
                 acc.checked_add(rank.engram.scale_bytes)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
             },
         )?;
         let staging_bytes = selected_ranks.iter().try_fold(
-            self.engram.shared_staging_bytes,
+            base_st,
             |acc, rank| {
                 acc.checked_add(rank.engram.staging_bytes)
                     .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
             },
         )?;
         let prefetch_queue_bytes = selected_ranks.iter().try_fold(
-            self.engram.shared_prefetch_queue_bytes,
+            base_pq,
             |acc, rank| {
                 acc.checked_add(rank.engram.prefetch_queue_bytes)
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
@@ -939,9 +953,10 @@ impl DeploymentCapabilities {
         )?;
         // Zero discretionary bytes still cover staging and any explicit cache or scale settings.
         let auto_budget = options.embedding_table_storage.is_none().then_some(0);
+        let has_tables = self.engram.has_tables && owns_shared;
         super::memory::plan_engram_host_memory_with_budget(
-            self.engram.has_tables,
-            self.engram.has_scale_planes,
+            has_tables,
+            self.engram.has_scale_planes && owns_shared,
             weight_bytes,
             scale_bytes,
             0,
@@ -1797,14 +1812,19 @@ fn evaluate_memory(
         budgets.available.resize(selected_ranks.len(), 0);
     }
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
-        if dev.architecture != cap.architecture {
+        let expected_arch = cap
+            .rank_architectures
+            .get(rank.rank as usize)
+            .copied()
+            .unwrap_or(cap.architecture);
+        if dev.architecture != expected_arch {
             return Ok(Feasibility::Infeasible {
                 scope: InfeasibilityScope::Device,
                 reason: format!(
                     "rank {} targets SM{}.{}, device is SM{}.{}",
                     rank.rank,
-                    cap.architecture[0],
-                    cap.architecture[1],
+                    expected_arch[0],
+                    expected_arch[1],
                     dev.architecture[0],
                     dev.architecture[1],
                 ),
@@ -2431,7 +2451,22 @@ fn select_from_matching<'a>(
         let arch_matching: Vec<&DeploymentCapabilities> = matching
             .iter()
             .copied()
-            .filter(|c| c.architecture == arch)
+            .filter(|c| {
+                let target_rank = options.cluster_rank;
+                match target_rank {
+                    Some(rank) => {
+                        c.rank_architectures
+                            .get(rank as usize)
+                            .copied()
+                            .unwrap_or(c.architecture)
+                            == arch
+                    }
+                    None => {
+                        c.architecture == arch
+                            || c.rank_architectures.iter().any(|&ra| ra == arch)
+                    }
+                }
+            })
             .collect();
         if !arch_matching.is_empty() {
             matching = arch_matching;
@@ -2668,10 +2703,25 @@ pub(super) fn select_deployment_with_decisions(
                 } else {
                     c.tensor_parallel as usize
                 };
+                let matches_arch = |c: &DeploymentCapabilities, arch: [i32; 2]| {
+                    match requested_rank {
+                        Some(rank) => {
+                            c.rank_architectures
+                                .get(rank as usize)
+                                .copied()
+                                .unwrap_or(c.architecture)
+                                == arch
+                        }
+                        None => {
+                            c.architecture == arch
+                                || c.rank_architectures.iter().any(|&ra| ra == arch)
+                        }
+                    }
+                };
                 let compatible_count = selection
                     .devices
                     .iter()
-                    .filter(|d| d.architecture == c.architecture)
+                    .filter(|d| matches_arch(c, d.architecture))
                     .count();
                 if compatible_count > 0 {
                     local_ranks_needed <= compatible_count
@@ -2720,6 +2770,20 @@ pub(super) fn select_deployment_with_decisions(
             c.cluster_world.is_none()
         }
     };
+    let matches_cand_arch = |c: &DeploymentCapabilities, arch: [i32; 2]| {
+        match requested_rank {
+            Some(rank) => {
+                c.rank_architectures
+                    .get(rank as usize)
+                    .copied()
+                    .unwrap_or(c.architecture)
+                    == arch
+            }
+            None => {
+                c.architecture == arch || c.rank_architectures.iter().any(|&ra| ra == arch)
+            }
+        }
+    };
     let target_arch = selection
         .devices
         .iter()
@@ -2727,13 +2791,13 @@ pub(super) fn select_deployment_with_decisions(
             matching
                 .iter()
                 .copied()
-                .any(|c| preferred_topology(c) && c.architecture == d.architecture)
+                .any(|c| preferred_topology(c) && matches_cand_arch(c, d.architecture))
         })
         .or_else(|| {
             selection
                 .devices
                 .iter()
-                .find(|d| matching.iter().any(|c| c.architecture == d.architecture))
+                .find(|d| matching.iter().any(|c| matches_cand_arch(c, d.architecture)))
         })
         .or_else(|| selection.devices.first())
         .map(|d| d.architecture);
@@ -2741,11 +2805,11 @@ pub(super) fn select_deployment_with_decisions(
         let arch_matching: Vec<&DeploymentCapabilities> = matching
             .iter()
             .copied()
-            .filter(|c| c.architecture == arch)
+            .filter(|c| matches_cand_arch(c, arch))
             .collect();
         if !arch_matching.is_empty() {
             for cand in &matching {
-                if cand.architecture != arch {
+                if !matches_cand_arch(cand, arch) {
                     excluded.push(cand.decision("filtered", "different GPU architecture"));
                 }
             }

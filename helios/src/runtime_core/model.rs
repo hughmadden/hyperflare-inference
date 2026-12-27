@@ -181,6 +181,8 @@ pub struct ClusterRank {
     pub rank: usize,
     /// Names the export; every host must load the same one.
     pub export_id: String,
+    /// Signed cluster topology from the deployment metadata.
+    pub topology: super::protobuf::wire::ClusterTopology,
 }
 
 /// A RoCEnante transport a rank's graphs launch: the pinned region and device counters (restored
@@ -719,10 +721,13 @@ impl LoadCatalog {
                     let selected = cores.swap_remove(position);
                     *cores = vec![selected];
                 }
+                let topology = super::protobuf::wire::ClusterTopology::try_from(c.topology)
+                    .unwrap_or(super::protobuf::wire::ClusterTopology::TopologyUnspecified);
                 Some(ClusterRank {
                     world: c.world as usize,
                     rank,
                     export_id: c.export_id,
+                    topology,
                 })
             }
             (None, Some(_)) => {
@@ -915,12 +920,23 @@ impl LoadCatalog {
         {
             return Err(invalid("graph requires an absent embedding-table resource"));
         }
-        let state_rows = server_config["state_rows"]
-            .as_u64()
-            .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
-            .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
+        let is_compute_peer = cluster.as_ref().is_some_and(|c| {
+            c.topology == super::protobuf::wire::ClusterTopology::TopologyHubSpoke
+                && c.rank != 0
+        });
+        let state_rows = if is_compute_peer {
+            server_config["state_rows"].as_u64().unwrap_or(0)
+        } else {
+            server_config["state_rows"]
+                .as_u64()
+                .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
+                .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?
+        };
         for core in cores.iter() {
             core.validate()?;
+            if is_compute_peer {
+                continue;
+            }
             let pool = core
                 .execution
                 .as_ref()
@@ -4569,6 +4585,7 @@ pub struct CoreIdentity {
 pub struct ClusterIdentity {
     pub world: u32,
     pub export: String,
+    pub topology: super::protobuf::wire::ClusterTopology,
 }
 
 /// Identity of an authenticated legacy model index.
@@ -4607,6 +4624,8 @@ pub(crate) fn legacy_identity(
         cluster: index.cluster.as_ref().map(|cluster| ClusterIdentity {
             world: cluster.world,
             export: cluster.export_id.clone(),
+            topology: super::protobuf::wire::ClusterTopology::try_from(cluster.topology)
+                .unwrap_or(super::protobuf::wire::ClusterTopology::TopologyUnspecified),
         }),
     })
 }
@@ -4906,6 +4925,7 @@ mod identity_tests {
             world: 2,
             rank: 0,
             export_id: "cluster-export".into(),
+            topology: protobuf::wire::ClusterTopology::TopologyTensorParallel,
         };
 
         validate_persistent_worker_topology(&[worker_core()], None).unwrap();

@@ -1385,6 +1385,25 @@ async fn qos_signed_chat_completions_nonstreaming_streaming_aliases_and_backend_
         .status,
         200
     );
+    // Stream generation routes MUST enforce signed Ed25519 QoS admission (no bypass).
+    for gen_path in ["/v1/streams/s1/resume", "/v1/streams/s1/evaluate"] {
+        let missing_proof = send_http(
+            fixture.addr,
+            "POST",
+            gen_path,
+            &[
+                ("Authorization", "Bearer backend-secret"),
+                ("Content-Type", "application/json"),
+            ],
+            Some(br#"{}"#),
+        )
+        .await;
+        assert!(
+            matches!(missing_proof.status, 401 | 403),
+            "{gen_path} without signed QoS proof returned {}",
+            missing_proof.status
+        );
+    }
 
     let base_body = br#"{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hello"}],"max_tokens":2}"#;
     let base_proof = signer.sign(&aud, base_body, "deepseek-v4.1-flash", "flash", "vip");

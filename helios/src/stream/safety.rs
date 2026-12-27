@@ -241,20 +241,59 @@ struct ActiveCall {
 /// Reusable DeepSeek V4.1 DSML parser wrapper emitting explicit
 /// `GroupOpen` / `CallOpen` / `CallClose` / `GroupClose` lifecycle events.
 pub struct StreamDsmlParser {
+    enabled: bool,
     spaced: bool,
+    start: OutputStart,
     tools: Vec<serde_json::Value>,
     special_tokens: Vec<(u32, String)>,
     backend: Option<DsmlBackend>,
     in_group: bool,
     group_calls: usize,
     active_call: Option<ActiveCall>,
-    /// Tracks recent bytes strictly while `in_group && active_call.is_none()` to detect
-    /// the closing `</｜DSML｜ calls>` (or `</｜DSML｜tool_calls>`) tag at the exact byte.
-    close_tail: String,
+    /// Tracks recent bytes strictly while checking for the group open marker before
+    /// the first `ToolBegin`, or the closing tag while `in_group && active_call.is_none()`.
+    marker_tail: String,
+    /// Exact accepted text fed into the current parser cycle so `Clone` / restore
+    /// reconstructs identical partial-marker and tool-group state.
+    replay_log: String,
+}
+
+impl Clone for StreamDsmlParser {
+    fn clone(&self) -> Self {
+        let mut rebuilt = Self::new_with_enabled(
+            self.enabled,
+            self.spaced,
+            self.tools.clone(),
+            self.start,
+            self.special_tokens.clone(),
+        );
+        if self.enabled && !self.replay_log.is_empty() {
+            let _ = rebuilt.push_text(&self.replay_log);
+        }
+        rebuilt
+    }
+}
+
+/// True when the active frontend contract declares DSML tool-call syntax.
+pub fn frontend_uses_dsml(syntax: &FrontendContract) -> bool {
+    syntax
+        .tools
+        .as_ref()
+        .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::Dsml)
 }
 
 impl StreamDsmlParser {
     pub fn new(
+        spaced: bool,
+        tools: Vec<serde_json::Value>,
+        start: OutputStart,
+        special_tokens: Vec<(u32, String)>,
+    ) -> Self {
+        Self::new_with_enabled(true, spaced, tools, start, special_tokens)
+    }
+
+    pub fn new_with_enabled(
+        enabled: bool,
         spaced: bool,
         tools: Vec<serde_json::Value>,
         start: OutputStart,
@@ -266,16 +305,27 @@ impl StreamDsmlParser {
             tools: tools.clone(),
             strip_tool_markup: false,
         };
-        let backend = DsmlBackend::new(config, spaced, special_tokens.clone());
+        let backend = enabled.then(|| DsmlBackend::new(config, spaced, special_tokens.clone()));
         Self {
+            enabled,
             spaced,
+            start,
             tools,
             special_tokens,
-            backend: Some(backend),
+            backend,
             in_group: false,
             group_calls: 0,
             active_call: None,
-            close_tail: String::new(),
+            marker_tail: String::new(),
+            replay_log: String::new(),
+        }
+    }
+
+    fn open_marker(&self) -> &'static str {
+        if self.spaced {
+            "<｜DSML｜ calls>"
+        } else {
+            "<｜DSML｜tool_calls>"
         }
     }
 
@@ -288,6 +338,9 @@ impl StreamDsmlParser {
     }
 
     fn reset_for_continuation(&mut self) {
+        if !self.enabled {
+            return;
+        }
         let config = OutputConfig {
             structured: false,
             start: OutputStart::Content,
@@ -299,6 +352,7 @@ impl StreamDsmlParser {
             self.spaced,
             self.special_tokens.clone(),
         ));
+        self.replay_log.clear();
     }
 
     pub fn in_tool_group(&self) -> bool {
@@ -306,6 +360,9 @@ impl StreamDsmlParser {
     }
 
     pub fn push_token(&mut self, token: u32) -> Result<Vec<DsmlStreamEvent>> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
         let backend = self
             .backend
             .as_mut()
@@ -315,24 +372,23 @@ impl StreamDsmlParser {
     }
 
     pub fn push_text(&mut self, text: &str) -> Result<Vec<DsmlStreamEvent>> {
-        if text.is_empty() {
+        if !self.enabled || text.is_empty() {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
         let mut rest = text;
-        let marker = self.close_marker();
-        let max_tail = marker.len().saturating_mul(2);
+        let open = self.open_marker();
+        let close = self.close_marker();
+        let max_tail = open.len().max(close.len()).saturating_mul(2);
 
         while !rest.is_empty() {
             let chunk_end = if self.in_group && self.active_call.is_none() {
-                // Feed byte-by-byte up to the exact closing tag boundary so trailing prose
-                // after `</｜DSML｜ calls>` resumes on a fresh continuation parser cleanly.
-                let mut combined = self.close_tail.clone();
+                let mut combined = self.marker_tail.clone();
                 combined.push_str(rest);
-                if let Some(found_at) = combined.find(marker) {
-                    let close_end_in_combined = found_at + marker.len();
-                    if close_end_in_combined > self.close_tail.len() {
-                        close_end_in_combined - self.close_tail.len()
+                if let Some(found_at) = combined.find(close) {
+                    let close_end_in_combined = found_at + close.len();
+                    if close_end_in_combined > self.marker_tail.len() {
+                        close_end_in_combined - self.marker_tail.len()
                     } else {
                         rest.len()
                     }
@@ -351,23 +407,47 @@ impl StreamDsmlParser {
                 .as_mut()
                 .ok_or("stream DSML parser is finished")?
                 .push(Input::Text(piece))?;
-            out.extend(self.translate_events(raw));
+            self.replay_log.push_str(piece);
+            let translated = self.translate_events(raw);
+
+            // Detect group opener even before the first `ToolBegin` so early tool results
+            // posted between `<｜DSML｜ calls>` and `<｜DSML｜ invoke>` are held safely.
+            if !self.in_group {
+                let mut probe = self.marker_tail.clone();
+                probe.push_str(piece);
+                if probe.contains(open) {
+                    self.in_group = true;
+                    self.group_calls = 0;
+                    self.marker_tail.clear();
+                    out.push(DsmlStreamEvent::GroupOpen);
+                }
+            }
+            out.extend(translated);
 
             if self.in_group && self.active_call.is_none() {
-                self.close_tail.push_str(piece);
-                if self.close_tail.contains(marker) {
+                self.marker_tail.push_str(piece);
+                if self.marker_tail.contains(close) {
                     let call_count = self.group_calls;
                     self.in_group = false;
                     self.group_calls = 0;
-                    self.close_tail.clear();
+                    self.marker_tail.clear();
                     out.push(DsmlStreamEvent::GroupClose { call_count });
                     self.reset_for_continuation();
-                } else if self.close_tail.len() > max_tail {
-                    let mut trim_from = self.close_tail.len() - max_tail;
-                    while !self.close_tail.is_char_boundary(trim_from) {
+                } else if self.marker_tail.len() > max_tail {
+                    let mut trim_from = self.marker_tail.len() - max_tail;
+                    while !self.marker_tail.is_char_boundary(trim_from) {
                         trim_from += 1;
                     }
-                    self.close_tail.drain(..trim_from);
+                    self.marker_tail.drain(..trim_from);
+                }
+            } else if !self.in_group {
+                self.marker_tail.push_str(piece);
+                if self.marker_tail.len() > max_tail {
+                    let mut trim_from = self.marker_tail.len() - max_tail;
+                    while !self.marker_tail.is_char_boundary(trim_from) {
+                        trim_from += 1;
+                    }
+                    self.marker_tail.drain(..trim_from);
                 }
             }
         }
@@ -375,12 +455,17 @@ impl StreamDsmlParser {
     }
 
     pub fn finish(mut self, cause: Termination) -> Result<Vec<DsmlStreamEvent>> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         if let Some(backend) = self.backend.take() {
             let raw = backend.finish(cause)?;
             out.extend(self.translate_events(raw));
         }
-        if self.in_group && self.active_call.is_none() && self.close_tail.contains(self.close_marker())
+        if self.in_group
+            && self.active_call.is_none()
+            && self.marker_tail.contains(self.close_marker())
         {
             out.push(DsmlStreamEvent::GroupClose {
                 call_count: self.group_calls,
@@ -401,7 +486,7 @@ impl StreamDsmlParser {
                     if !self.in_group {
                         self.in_group = true;
                         self.group_calls = 0;
-                        self.close_tail.clear();
+                        self.marker_tail.clear();
                         out.push(DsmlStreamEvent::GroupOpen);
                     }
                     self.active_call = Some(ActiveCall {
@@ -409,7 +494,7 @@ impl StreamDsmlParser {
                         name: name.clone(),
                         arguments: String::new(),
                     });
-                    self.close_tail.clear();
+                    self.marker_tail.clear();
                     out.push(DsmlStreamEvent::CallOpen { index, name });
                 }
                 Event::ToolArguments { index, text } => {
@@ -424,7 +509,7 @@ impl StreamDsmlParser {
                     if let Some(call) = self.active_call.take() {
                         debug_assert_eq!(call.index, index);
                         self.group_calls += 1;
-                        self.close_tail.clear();
+                        self.marker_tail.clear();
                         out.push(DsmlStreamEvent::CallClose {
                             index: call.index,
                             name: call.name,

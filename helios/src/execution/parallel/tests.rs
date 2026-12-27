@@ -1476,6 +1476,7 @@ mod coordinator_tests {
             shutdown: None,
             timeout: Duration::from_secs(5),
             last_poll: None,
+            hub_spoke: false,
         }
     }
 
@@ -6574,6 +6575,291 @@ mod handoff_perf_tests {
         );
         // Peer controller was cancelled when channel EOF was observed.
         assert!(peer_controller.is_cancelled());
+    }
+
+    #[test]
+    fn hub_spoke_asymmetric_manifests_and_independent_startup_wake_tuning() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
+
+        struct StubSleep(Mutex<crate::execution::SleepStatus>);
+        impl crate::execution::SleepController for StubSleep {
+            fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(
+                &self,
+                level: crate::execution::SleepLevel,
+            ) -> Result<crate::execution::SleepOutcome> {
+                let mut st = self.0.lock().unwrap();
+                st.is_sleeping = true;
+                st.level = Some(level.as_u8());
+                Ok(crate::execution::SleepOutcome {
+                    level: level.as_u8(),
+                    ..Default::default()
+                })
+            }
+            fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+                *self.0.lock().unwrap() = crate::execution::SleepStatus::default();
+                Ok(crate::execution::WakeOutcome { restored_bytes: 0 })
+            }
+            fn status(&self) -> crate::execution::SleepStatus {
+                *self.0.lock().unwrap()
+            }
+            fn defers_wake_tuning(&self) -> bool {
+                true
+            }
+        }
+
+        struct StubEngine {
+            manifest: ExecutionManifest,
+            startup_runs: Arc<Mutex<Vec<usize>>>,
+            wake_runs: Arc<Mutex<Vec<usize>>>,
+            in_flight: VecDeque<(Fence, usize)>,
+            next_fence: u64,
+        }
+        impl StubEngine {
+            fn new(
+                manifest: ExecutionManifest,
+                startup_runs: Arc<Mutex<Vec<usize>>>,
+                wake_runs: Arc<Mutex<Vec<usize>>>,
+            ) -> Self {
+                Self {
+                    manifest,
+                    startup_runs,
+                    wake_runs,
+                    in_flight: VecDeque::new(),
+                    next_fence: 1,
+                }
+            }
+        }
+        impl ParallelRankEngine for StubEngine {
+            fn manifest(&self) -> &ExecutionManifest {
+                &self.manifest
+            }
+            fn outstanding(&self) -> usize {
+                self.in_flight.len()
+            }
+            fn park(&self) -> bool {
+                false
+            }
+            fn can_submit(&self, _grammar: bool) -> bool {
+                true
+            }
+            fn can_submit_step(
+                &self,
+                _graph: usize,
+                _requires_empty_queue: bool,
+                _blocks_following: bool,
+            ) -> bool {
+                true
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                Ok(Fence(self.next_fence))
+            }
+            fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
+                self.startup_runs.lock().unwrap().push(index);
+                Ok(())
+            }
+            fn replay_wake_tuning_graph(&mut self, index: usize, _deadline: Instant) -> Result<()> {
+                self.wake_runs.lock().unwrap().push(index);
+                Ok(())
+            }
+            fn validate_submission_step(
+                &mut self,
+                _graph: usize,
+                _uploads: &[Upload<'_>],
+                _requires_empty_queue: bool,
+                _blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                Ok(Some(Fence(self.next_fence)))
+            }
+            fn submit_step(
+                &mut self,
+                graph: usize,
+                _uploads: &[Upload<'_>],
+                _requires_empty_queue: bool,
+                _blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                let fence = Fence(self.next_fence);
+                self.next_fence += 1;
+                self.in_flight.push_back((fence, graph));
+                Ok(Some(fence))
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                let Some((fence, graph)) = self.in_flight.pop_front() else {
+                    return Ok(None);
+                };
+                let mut done = completed(1);
+                done.fence = fence;
+                done.graph_index = graph;
+                let mut records = vec![
+                    CompletionRecord {
+                        generation: 0,
+                        submission_sequence: 0,
+                        consumed_tokens: 0,
+                        generated_tokens: 0,
+                        token_id: -1,
+                        status: 0,
+                        error_code: 0,
+                        reserved: 0,
+                        vector: Some(crate::execution::TokenVector {
+                            tokens: vec![-1; self.manifest.completion_token_capacity],
+                            ..Default::default()
+                        }),
+                    };
+                    self.manifest.request_capacity()
+                ];
+                if let Some(rec) = records.first_mut() {
+                    rec.submission_sequence = fence.0 as i64;
+                }
+                done.records = records.into();
+                Ok(Some(done))
+            }
+            fn close(&mut self) -> Shutdown {
+                Shutdown {
+                    drained: true,
+                    error: None,
+                }
+            }
+            fn abandon(&mut self, error: Error) -> Shutdown {
+                Shutdown {
+                    drained: false,
+                    error: Some(error),
+                }
+            }
+        }
+
+        let make_manifest = |active: &[usize], extra_buf: bool| {
+            let mut m = crate::execution::tests::tuning_manifest();
+            m.graphs[0].kind = crate::execution::GraphKind::Decode;
+            m.graphs[0].tuned_bindings.clear();
+            m.tuning_graphs.clear();
+            for idx in 0..3usize {
+                let cname = format!("hs_choice_{idx}");
+                let sname = format!("hs_status_{idx}");
+                m.buffers.push(crate::execution::BufferDescriptor {
+                    name: cname.clone(),
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                    nbytes: 4,
+                    address: 0x5_0000 + (idx * 0x200),
+                });
+                m.buffers.push(crate::execution::BufferDescriptor {
+                    name: sname.clone(),
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                    nbytes: 4,
+                    address: 0x5_0100 + (idx * 0x200),
+                });
+                m.tuning_graphs.push(crate::execution::TuningGraphDescriptor {
+                    name: format!("hs_tune_{idx}"),
+                    handle: if active.contains(&idx) { 0x9_5000 + idx } else { 0 },
+                    outputs: vec![cname.clone()],
+                    status_buffer: sname,
+                    completed: !active.contains(&idx),
+                });
+                if active.contains(&idx) {
+                    m.graphs[0].tuned_bindings.push(crate::execution::TunedBinding {
+                        buffer: cname,
+                        tuning_graph: format!("hs_tune_{idx}"),
+                    });
+                }
+            }
+            if extra_buf {
+                m.buffers.push(crate::execution::BufferDescriptor {
+                    name: "coord_only_buf".into(),
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                    nbytes: 4,
+                    address: 0x6_0000,
+                });
+            }
+            m.async_transfers = Some(crate::execution::AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+            m.validate().unwrap();
+            m
+        };
+
+        let m0 = make_manifest(&[0, 2], true);
+        let m1 = make_manifest(&[1], false);
+        let m2 = make_manifest(&[], false);
+        assert_eq!(m0.referenced_tuning_graphs(), vec![0, 2]);
+        assert_eq!(m1.referenced_tuning_graphs(), vec![1]);
+        assert!(m2.referenced_tuning_graphs().is_empty());
+
+        let _unused = AtomicU64::new(0);
+        let (s0, w0) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (s1_runs, w1) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (s2_runs, w2) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let local = StubEngine::new(m0.clone(), Arc::clone(&s0), Arc::clone(&w0));
+        let peer1 = StubEngine::new(m1, Arc::clone(&s1_runs), Arc::clone(&w1));
+        let peer2 = StubEngine::new(m2, Arc::clone(&s2_runs), Arc::clone(&w2));
+        let (r1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (r2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let sleep1: Arc<dyn crate::execution::SleepController> =
+            Arc::new(StubSleep(Mutex::new(crate::execution::SleepStatus::default())));
+        let sleep2: Arc<dyn crate::execution::SleepController> =
+            Arc::new(StubSleep(Mutex::new(crate::execution::SleepStatus::default())));
+
+        let h1 = std::thread::spawn(move || {
+            serve_rank_with_mode(
+                sock1,
+                1,
+                3,
+                crate::offload::PeerGraphLeases::default(),
+                peer1,
+                Some(sleep1),
+                true,
+            )
+        });
+        let h2 = std::thread::spawn(move || {
+            serve_rank_with_mode(
+                sock2,
+                2,
+                3,
+                crate::offload::PeerGraphLeases::default(),
+                peer2,
+                Some(sleep2),
+                true,
+            )
+        });
+
+        let mut coord = ParallelCoordinator::new_with_mode(m0, vec![r1, r2], true, |_| Ok(local))
+            .unwrap();
+        assert_eq!(*s0.lock().unwrap(), vec![0, 2]);
+        assert_eq!(*s1_runs.lock().unwrap(), vec![1]);
+        assert!(s2_runs.lock().unwrap().is_empty());
+
+        // Wake tuning runs each rank's own independent list (including empty peer 2).
+        coord
+            .sleep_peers(crate::execution::SleepLevel::Level1, Duration::from_secs(5))
+            .unwrap();
+        coord
+            .wake_peers(crate::execution::SleepLevel::Level1, Duration::from_secs(5))
+            .unwrap();
+        coord.replay_wake_tuning(Duration::from_secs(5)).unwrap();
+        assert_eq!(*w0.lock().unwrap(), vec![0, 2]);
+        assert_eq!(*w1.lock().unwrap(), vec![1]);
+        assert!(w2.lock().unwrap().is_empty());
+
+        // Asymmetric step submission and completion succeed without output-digest mismatch.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let done = loop {
+            if let Some(done) = coord.poll().unwrap() {
+                break done;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for asymmetric completion");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(done.fence, Fence(1));
+
+        assert!(coord.close().drained);
+        assert!(h1.join().unwrap().drained);
+        assert!(h2.join().unwrap().drained);
     }
 
 }

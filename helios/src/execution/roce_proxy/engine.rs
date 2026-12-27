@@ -25,15 +25,15 @@ use ring::rand::{SecureRandom, SystemRandom};
 use super::super::roce_fabric::MAX_DECODED_ENDPOINTS;
 use super::abi::{
     CREDIT_AG, CREDIT_RS, CTRL16_HUB_RANK, CTRL16_PEER_NBYTES, CTRL16_PEER_OFFSET,
-    HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_HUB_SPOKE_GATHER, KIND_HUB_SPOKE_SCATTER,
-    KIND_ONESHOT, KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS,
-    RING_CHUNK_BYTES, RING_COMPLETION, RING_WINDOW, RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE,
-    ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_MAX_HCAS,
-    ROCE_MAX_LANES, ROCE_MAX_PEERS, ROCE_MAX_RAILS, ROCE_RELAY_OPS, ROCE_RESERVE_OPS,
-    ROCE_SEND_DEPTH, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS, ROCE_WFE_IDLE_PARKS, RingDescriptor,
-    RingMailbox, RoceBlob, RoceSeqAbi, credit_phases, kind_1hop, kind_phases, rail_stripe_packs,
-    ring_ack_offset, ring_bytes, ring_dir_shard_bounds, ring_inbox_offset, ring_outgoing_offset,
-    ring_slot, roce_layout_for_abi, shard_start,
+    CTRL16_PROXY_ABORT, HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_HUB_SPOKE_GATHER,
+    KIND_HUB_SPOKE_SCATTER, KIND_ONESHOT, KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_VARLEN,
+    PIPE_PHASE_AG, PIPE_PHASE_RS, RING_CHUNK_BYTES, RING_COMPLETION, RING_WINDOW,
+    RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE, ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS,
+    ROCE_MAX_CHUNKS, ROCE_MAX_HCAS, ROCE_MAX_LANES, ROCE_MAX_PEERS, ROCE_MAX_RAILS, ROCE_RELAY_OPS,
+    ROCE_RESERVE_OPS, ROCE_SEND_DEPTH, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS, ROCE_WFE_IDLE_PARKS,
+    RingDescriptor, RingMailbox, RoceBlob, RoceSeqAbi, credit_array_bytes, credit_phases,
+    kind_1hop, kind_phases, rail_stripe_packs, ring_ack_offset, ring_bytes, ring_dir_shard_bounds,
+    ring_inbox_offset, ring_outgoing_offset, ring_slot, roce_layout_for_abi, shard_start,
 };
 use super::verbs::{
     IBV_ACCESS_LOCAL_WRITE, IBV_ACCESS_REMOTE_WRITE, IBV_WC_SUCCESS, LiveVerbs, QpConnectParams,
@@ -42,6 +42,18 @@ use super::verbs::{
 
 /// Bounded deadline for draining in-flight RDMA completions and relay mailboxes during rollover pause.
 const PAUSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Active-step no-progress watchdog for ABI-16 hub-and-spoke credit waits and release drains.
+pub const HUB_SPOKE_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Explicit destination memory layout exchanged per peer for asymmetric ABI-16 star transfers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerLayout {
+    pub recv_off: u64,
+    pub flag_off: u64,
+    pub credit_off: u64,
+    pub slot_bytes: u64,
+    pub recv_region_len: u64,
+}
 
 const PSN_MASK: u32 = 0x00ff_ffff;
 
@@ -254,6 +266,8 @@ struct ProxyCore<B: VerbsBackend> {
     hairpin_pacing: bool,
     hairpin_peer: [bool; ROCE_MAX_PEERS],
     star_hub: Option<usize>,
+    peer_layout: [PeerLayout; ROCE_MAX_PEERS],
+    last_sent_credit: u64,
     #[cfg(test)]
     idle_probe: Option<Arc<IdleProbe>>,
 }
@@ -263,6 +277,31 @@ unsafe impl<B: VerbsBackend> Send for ProxyCore<B> {}
 
 impl<B: VerbsBackend> Drop for ProxyCore<B> {
     fn drop(&mut self) {
+        if self.seq_abi == RoceSeqAbi::V16U64 {
+            // Drain/abort any waiting GPU kernels before destroying QPs and deregistering MRs.
+            if self.status.failed.load(Ordering::Acquire) {
+                self.signal_proxy_abort(1);
+            }
+            let deadline = Instant::now() + HUB_SPOKE_WATCHDOG_TIMEOUT;
+            while Instant::now() < deadline {
+                let mut pending = 0u32;
+                for hca in &self.hcas {
+                    for p in 0..self.world {
+                        for l in 0..self.n_lane {
+                            pending += hca.outstanding[p][l];
+                        }
+                    }
+                }
+                if pending == 0 {
+                    break;
+                }
+                if self.drain_all().is_err() {
+                    self.signal_proxy_abort(1);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
         for hca in self.hcas.drain(..) {
             for p in 0..ROCE_MAX_PEERS {
                 for l in 0..ROCE_MAX_LANES {
@@ -366,8 +405,30 @@ impl<B: VerbsBackend> ProxyCore<B> {
     #[inline]
     fn credit_range(&self) -> (u64, u64) {
         let start = self.ctrl_off + self.seq_abi.ctrl_offsets().credit as u64;
-        let end = self.ctrl_off + self.ctrl_bytes;
+        let end = if self.seq_abi == RoceSeqAbi::V16U64 {
+            start + credit_array_bytes(self.seq_abi)
+        } else {
+            // Preserve V14/V15 control-tail coverage so legacy ABI-15 ring tests and cores
+            // referencing `region_bytes - 8` continue to validate cleanly.
+            self.ctrl_off + self.ctrl_bytes
+        };
+        debug_assert!(end <= self.ctrl_off + self.ctrl_bytes);
         (start, end)
+    }
+
+    #[inline]
+    fn signal_proxy_abort(&self, code: u64) {
+        if self.seq_abi == RoceSeqAbi::V16U64 {
+            self.ctrl_u64_at_byte(CTRL16_PROXY_ABORT)
+                .store(code, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn fail_with_abort(&self, msg: String, code: u64) {
+        self.signal_proxy_abort(code);
+        self.status.set_error(msg);
+        self.status.failed.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -1342,6 +1403,114 @@ impl<B: VerbsBackend> ProxyCore<B> {
         Ok(hub)
     }
 
+    fn post_credits_to_peer(&mut self, p: usize, seq: u64) -> Result<(), ()> {
+        let peer_credit_base = if self.seq_abi == RoceSeqAbi::V16U64 {
+            self.peer_layout[p].credit_off
+        } else {
+            self.ctrl_off + self.seq_abi.ctrl_offsets().credit as u64
+        };
+        let credit_off = peer_credit_base + (self.rank as u64) * (self.seq_abi.flag_bytes() as u64);
+        let seq_u32 = seq as u32;
+        let seq_u64 = seq;
+        let (credit_local_addr, credit_len) = match self.seq_abi {
+            RoceSeqAbi::V14U32 => ((&seq_u32 as *const u32) as u64, 4u32),
+            RoceSeqAbi::V15U64 | RoceSeqAbi::V16U64 => ((&seq_u64 as *const u64) as u64, 8u32),
+        };
+        let h = self.rail_hca[p][0];
+        self.reserve(h, p, 0)?;
+        let remote_addr = self.remote_addr(p, credit_off);
+        let op = RdmaWriteOp {
+            wr_id: p as u64,
+            local_addr: credit_local_addr,
+            length: credit_len,
+            lkey: 0,
+            remote_addr,
+            rkey: self.remote_rkey_for(p, 0, RemoteRange::Credit),
+            inline: true,
+            signaled: true,
+        };
+        let qp = self.hcas[h].qp[p][0].expect("connected peer QP").0;
+        if let Err(rc) = self.backend.post_rdma_write_chain(qp, &[op]) {
+            self.set_errno_err("ibv_post_send(credit)", rc);
+            self.signal_proxy_abort(1);
+            return Err(());
+        }
+        self.hcas[h].outstanding[p][0] += 1;
+        Ok(())
+    }
+
+    fn forward_local_hub_spoke_credit(&mut self) -> Result<(), ()> {
+        if self.seq_abi != RoceSeqAbi::V16U64 || self.star_hub.is_none() || self.n_rail == 0 {
+            return Ok(());
+        }
+        let local_credit = self.load_ctrl_credit(self.rank);
+        if local_credit <= self.last_sent_credit {
+            return Ok(());
+        }
+        for p in 0..self.world {
+            if !self.star_linked(p) {
+                continue;
+            }
+            self.post_credits_to_peer(p, local_credit)?;
+        }
+        self.last_sent_credit = local_credit;
+        Ok(())
+    }
+
+    fn wait_hub_spoke_slot_credit(&mut self, peers: &[usize], needed_seq: u64) -> Result<(), ()> {
+        let mut last_progress = Instant::now();
+        let mut prev_credits = [0u64; ROCE_MAX_PEERS];
+        for &p in peers {
+            prev_credits[p] = self.load_ctrl_credit(p);
+        }
+        loop {
+            let mut all_ready = true;
+            for &p in peers {
+                let got = self.load_ctrl_credit(p);
+                if got > prev_credits[p] {
+                    prev_credits[p] = got;
+                    last_progress = Instant::now();
+                }
+                if !self.seq_reached(got, needed_seq) {
+                    all_ready = false;
+                }
+            }
+            if all_ready {
+                return Ok(());
+            }
+            self.forward_local_hub_spoke_credit()?;
+            if self.drain_all().is_err() {
+                self.signal_proxy_abort(1);
+                return Err(());
+            }
+            if self.load_ctrl_error() != 0 {
+                self.fail_with_abort(
+                    format!("hub-spoke credit wait abandoned: kernel timed out waiting for slot release {needed_seq}"),
+                    2,
+                );
+                return Err(());
+            }
+            if !self.status.running.load(Ordering::Relaxed) {
+                self.fail_with_abort(
+                    format!("RoCE proxy stopped waiting for slot release {needed_seq}"),
+                    1,
+                );
+                return Err(());
+            }
+            if last_progress.elapsed() >= HUB_SPOKE_WATCHDOG_TIMEOUT {
+                self.fail_with_abort(
+                    format!(
+                        "hub-spoke watchdog timed out after {} ms waiting for slot release {needed_seq}",
+                        HUB_SPOKE_WATCHDOG_TIMEOUT.as_millis()
+                    ),
+                    3,
+                );
+                return Err(());
+            }
+            std::thread::yield_now();
+        }
+    }
+
     fn post_hub_spoke_slice(
         &mut self,
         seq: u64,
@@ -1352,12 +1521,19 @@ impl<B: VerbsBackend> ProxyCore<B> {
     ) -> Result<(), ()> {
         let peer_off = self.load_peer_offset(slot, peer);
         let nbytes = self.load_peer_nbytes(slot, peer);
+        let dst = self.peer_layout[peer];
         let end = peer_off.checked_add(u64::from(nbytes));
-        if nbytes % 16 != 0 || peer_off % 16 != 0 || end.is_none_or(|e| e > self.slot_bytes) {
-            self.status.set_error(format!(
-                "{op_name} slice out of bounds for peer {peer}: offset={peer_off}, nbytes={nbytes}, slot_bytes={}",
-                self.slot_bytes
-            ));
+        if nbytes % 16 != 0
+            || peer_off % 16 != 0
+            || end.is_none_or(|e| e > self.slot_bytes || e > dst.slot_bytes)
+        {
+            self.fail_with_abort(
+                format!(
+                    "{op_name} slice out of bounds for peer {peer}: offset={peer_off}, nbytes={nbytes}, local_slot_bytes={}, peer_slot_bytes={}",
+                    self.slot_bytes, dst.slot_bytes
+                ),
+                4,
+            );
             return Err(());
         }
         let slot_u64 = slot as u64;
@@ -1365,16 +1541,40 @@ impl<B: VerbsBackend> ProxyCore<B> {
             self.region
                 .add((self.send_off + slot_u64 * self.slot_bytes + peer_off) as usize)
         };
-        let remote_off = self.recv_off
-            + ((src_rank as u64) * (ROCE_SLOTS as u64) + slot_u64) * self.slot_bytes
-            + peer_off;
-        let flag_off = self.flag_off
-            + ((src_rank as u64) * (ROCE_SLOTS as u64) + slot_u64)
-                * (self.n_rail as u64)
-                * ROCE_FLAG_STRIDE;
+        let remote_off = dst
+            .recv_off
+            .checked_add(((src_rank as u64) * (ROCE_SLOTS as u64) + slot_u64) * dst.slot_bytes)
+            .and_then(|o| o.checked_add(peer_off))
+            .ok_or_else(|| {
+                self.fail_with_abort(format!("{op_name} destination offset overflow for peer {peer}"), 4);
+            })?;
+        let remote_end = remote_off.checked_add(u64::from(nbytes)).ok_or_else(|| {
+            self.fail_with_abort(format!("{op_name} destination end overflow for peer {peer}"), 4);
+        })?;
+        let flag_off = dst
+            .flag_off
+            .checked_add(
+                ((src_rank as u64) * (ROCE_SLOTS as u64) + slot_u64)
+                    * (self.n_rail as u64)
+                    * ROCE_FLAG_STRIDE,
+            )
+            .ok_or_else(|| {
+                self.fail_with_abort(format!("{op_name} destination flag overflow for peer {peer}"), 4);
+            })?;
+        let flag_end = flag_off + u64::from(self.seq_abi.flag_bytes());
+        if remote_end > dst.recv_region_len || flag_end > dst.recv_region_len {
+            self.fail_with_abort(
+                format!(
+                    "{op_name} remote write exceeds peer {peer} recv registration: remote_end={remote_end}, flag_end={flag_end}, recv_region_len={}",
+                    dst.recv_region_len
+                ),
+                4,
+            );
+            return Err(());
+        }
         // Always post the inline sequence flag even when `nbytes == 0` so idle compute peers
         // never deadlock waiting for `seq`.
-        self.post_striped(
+        let res = self.post_striped(
             peer,
             send,
             remote_off,
@@ -1383,7 +1583,11 @@ impl<B: VerbsBackend> ProxyCore<B> {
             seq,
             0,
             RemoteRange::Recv,
-        )
+        );
+        if res.is_err() {
+            self.signal_proxy_abort(1);
+        }
+        res
     }
 
     fn post_hub_spoke_scatter(&mut self, seq: u64, slot: usize) -> Result<(), ()> {
@@ -1391,13 +1595,21 @@ impl<B: VerbsBackend> ProxyCore<B> {
         if self.rank != hub {
             return Ok(());
         }
+        let mut peers = [0usize; ROCE_MAX_PEERS];
+        let mut count = 0usize;
         for peer in 0..self.world {
-            if peer == hub {
-                continue;
+            if peer != hub {
+                peers[count] = peer;
+                count += 1;
             }
+        }
+        if seq > ROCE_SLOTS as u64 {
+            self.wait_hub_spoke_slot_credit(&peers[..count], seq - ROCE_SLOTS as u64)?;
+        }
+        for &peer in &peers[..count] {
             self.post_hub_spoke_slice(seq, slot, peer, hub, "KIND_HUB_SPOKE_SCATTER")?;
         }
-        Ok(())
+        self.pipe_op_release(seq, "hub_spoke_scatter")
     }
 
     fn post_hub_spoke_gather(&mut self, seq: u64, slot: usize) -> Result<(), ()> {
@@ -1405,7 +1617,11 @@ impl<B: VerbsBackend> ProxyCore<B> {
         if self.rank == hub {
             return Ok(());
         }
-        self.post_hub_spoke_slice(seq, slot, hub, self.rank, "KIND_HUB_SPOKE_GATHER")
+        if seq > ROCE_SLOTS as u64 {
+            self.wait_hub_spoke_slot_credit(&[hub], seq - ROCE_SLOTS as u64)?;
+        }
+        self.post_hub_spoke_slice(seq, slot, hub, self.rank, "KIND_HUB_SPOKE_GATHER")?;
+        self.pipe_op_release(seq, "hub_spoke_gather")
     }
 
     fn post_op(&mut self, seq: u64, nbytes: u32) -> Result<(), ()> {
@@ -1720,8 +1936,13 @@ impl<B: VerbsBackend> ProxyCore<B> {
 
     fn pipe_op_release(&mut self, seq: u64, what: &str) -> Result<(), ()> {
         self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
+        let mut last_progress = Instant::now();
+        let mut prev_pending = u32::MAX;
         loop {
-            self.drain_all()?;
+            if self.drain_all().is_err() {
+                self.signal_proxy_abort(1);
+                return Err(());
+            }
             let mut pending = 0u32;
             for h in 0..self.n_hca {
                 for p in 0..self.world {
@@ -1733,16 +1954,34 @@ impl<B: VerbsBackend> ProxyCore<B> {
             if pending == 0 {
                 break;
             }
+            if pending < prev_pending {
+                prev_pending = pending;
+                last_progress = Instant::now();
+            } else if self.seq_abi == RoceSeqAbi::V16U64
+                && last_progress.elapsed() >= HUB_SPOKE_WATCHDOG_TIMEOUT
+            {
+                self.fail_with_abort(
+                    format!(
+                        "{what} op {seq} watchdog timed out after {} ms with {pending} pending WR(s)",
+                        HUB_SPOKE_WATCHDOG_TIMEOUT.as_millis()
+                    ),
+                    3,
+                );
+                return Err(());
+            }
             let err_seq = self.load_ctrl_error();
             if err_seq != 0 {
-                self.status.set_error(format!(
-                    "{what} op {seq} abandoned: kernel timed out at seq {err_seq}"
-                ));
+                self.fail_with_abort(
+                    format!("{what} op {seq} abandoned: kernel timed out at seq {err_seq}"),
+                    2,
+                );
                 return Err(());
             }
             if !self.status.running.load(Ordering::Relaxed) {
-                self.status
-                    .set_error(format!("RoCE proxy stopped releasing {what} op {seq}"));
+                self.fail_with_abort(
+                    format!("RoCE proxy stopped releasing {what} op {seq}"),
+                    1,
+                );
                 return Err(());
             }
         }
@@ -2225,6 +2464,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 return;
             }
             if seq == self.last_seq {
+                if self.forward_local_hub_spoke_credit().is_err() {
+                    self.status.failed.store(true, Ordering::Release);
+                    return;
+                }
                 idle += 1;
                 // Park until the long-idle nap; from then on poll and drain like the polling loop.
                 let parking = wfe_slice != 0 && idle <= park_limit;
@@ -2347,6 +2590,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     Err(())
                 };
                 if res.is_err() {
+                    self.signal_proxy_abort(1);
                     self.status.failed.store(true, Ordering::Release);
                     return;
                 }
@@ -2559,7 +2803,7 @@ impl RoceProxy<LiveVerbs> {
         varlen_bytes: u64,
     ) -> Result<Self, String> {
         unsafe {
-            Self::create_with_backend_and_abi(
+            Self::create_with_backend_abi_and_star(
                 LiveVerbs,
                 seq_abi,
                 world,
@@ -2573,6 +2817,43 @@ impl RoceProxy<LiveVerbs> {
                 slot_bytes,
                 pipe_bytes,
                 varlen_bytes,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn create_star_with_gids_and_abi(
+        seq_abi: RoceSeqAbi,
+        world: usize,
+        rank: usize,
+        hub_rank: usize,
+        hca_names: &[&str],
+        gid_indices: &[i32],
+        traffic_class: i32,
+        n_lane: usize,
+        region: *mut u8,
+        region_bytes: u64,
+        slot_bytes: u64,
+        pipe_bytes: u64,
+        varlen_bytes: u64,
+    ) -> Result<Self, String> {
+        unsafe {
+            Self::create_with_backend_abi_and_star(
+                LiveVerbs,
+                seq_abi,
+                world,
+                rank,
+                hca_names,
+                gid_indices,
+                traffic_class,
+                n_lane,
+                region,
+                region_bytes,
+                slot_bytes,
+                pipe_bytes,
+                varlen_bytes,
+                Some(hub_rank),
             )
         }
     }
@@ -2638,6 +2919,43 @@ impl<B: VerbsBackend> RoceProxy<B> {
         pipe_bytes: u64,
         varlen_bytes: u64,
     ) -> Result<Self, String> {
+        unsafe {
+            Self::create_with_backend_abi_and_star(
+                backend,
+                seq_abi,
+                world,
+                rank,
+                hca_names,
+                gid_indices,
+                traffic_class,
+                n_lane,
+                region,
+                region_bytes,
+                slot_bytes,
+                pipe_bytes,
+                varlen_bytes,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn create_with_backend_abi_and_star(
+        backend: B,
+        seq_abi: RoceSeqAbi,
+        world: usize,
+        rank: usize,
+        hca_names: &[&str],
+        gid_indices: &[i32],
+        traffic_class: i32,
+        n_lane: usize,
+        region: *mut u8,
+        region_bytes: u64,
+        slot_bytes: u64,
+        pipe_bytes: u64,
+        varlen_bytes: u64,
+        star_hub: Option<usize>,
+    ) -> Result<Self, String> {
         let Some(layout) =
             roce_layout_for_abi(seq_abi, world, slot_bytes, pipe_bytes, varlen_bytes)
         else {
@@ -2661,6 +2979,18 @@ impl<B: VerbsBackend> RoceProxy<B> {
             }
         }
 
+        if let Some(hub) = star_hub
+            && (!(2..=ROCE_MAX_PEERS).contains(&world) || hub >= world)
+        {
+            return Err("invalid star hub rank".into());
+        }
+        let default_peer_layout = PeerLayout {
+            recv_off: layout.recv_off,
+            flag_off: layout.flag_off,
+            credit_off: layout.ctrl_off + seq_abi.ctrl_offsets().credit as u64,
+            slot_bytes,
+            recv_region_len: layout.send_off,
+        };
         let n_hca = hca_names.len();
         let status = Arc::new(SharedStatus::new());
         let mut core = Box::new(ProxyCore {
@@ -2717,7 +3047,9 @@ impl<B: VerbsBackend> RoceProxy<B> {
             relay_to: [-1; ROCE_MAX_PEERS],
             hairpin_pacing: false,
             hairpin_peer: [false; ROCE_MAX_PEERS],
-            star_hub: None,
+            star_hub,
+            peer_layout: [default_peer_layout; ROCE_MAX_PEERS],
+            last_sent_credit: 0,
             #[cfg(test)]
             idle_probe: None,
         });
@@ -2827,7 +3159,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
             };
             let mut qp_err = None;
             'peers: for p in 0..world {
-                if p == rank {
+                if p == rank || !core.star_linked(p) {
                     continue;
                 }
                 for l in 0..n_lane {
@@ -2869,7 +3201,11 @@ impl<B: VerbsBackend> RoceProxy<B> {
             }
         }
 
-        let peer_count = (world - 1) as u64;
+        let peer_count = match star_hub {
+            Some(hub) if rank == hub => (world - 1) as u64,
+            Some(_) => 1,
+            None => (world - 1) as u64,
+        };
         Ok(Self {
             state: Mutex::new(ProxyRunState::Idle(core)),
             status,
@@ -2983,7 +3319,26 @@ impl<B: VerbsBackend> RoceProxy<B> {
                     "star topology requires 2..16 ranks with valid hub rank before connect".into(),
                 );
             }
+            if let Some(existing) = c.star_hub
+                && existing != hub_rank
+            {
+                return Err(format!(
+                    "star hub {hub_rank} differs from constructor hub {existing}"
+                ));
+            }
             c.star_hub = Some(hub_rank);
+            // Guarantee zero worker-to-worker QPs even if caller constructed without `star_hub`.
+            for hca in &mut c.hcas {
+                for p in 0..c.world {
+                    if p != c.rank && c.rank != hub_rank && p != hub_rank {
+                        for l in 0..ROCE_MAX_LANES {
+                            if let Some((qp, _)) = hca.qp[p][l].take() {
+                                c.backend.destroy_qp(qp);
+                            }
+                        }
+                    }
+                }
+            }
             let peers = if c.rank == hub_rank {
                 (c.world - 1) as u64
             } else {
@@ -2992,6 +3347,41 @@ impl<B: VerbsBackend> RoceProxy<B> {
             self.ring_peer_count.store(peers, Ordering::Relaxed);
             Ok(())
         })
+    }
+
+    /// Install explicit per-peer receive/flag/credit layouts for heterogeneous ABI-16 clusters.
+    pub fn set_peer_layouts(&self, layouts: &[PeerLayout]) -> Result<(), String> {
+        self.with_idle_mut(|c| {
+            if layouts.len() != c.world {
+                return Err(format!(
+                    "peer layout table has {} entries for world {}",
+                    layouts.len(),
+                    c.world
+                ));
+            }
+            for (p, l) in layouts.iter().enumerate() {
+                if l.slot_bytes == 0 || l.slot_bytes % 16 != 0 || l.recv_region_len == 0 {
+                    return Err(format!("invalid peer layout for rank {p}: {l:?}"));
+                }
+                c.peer_layout[p] = *l;
+            }
+            Ok(())
+        })
+    }
+
+    /// Count currently allocated queue pairs across all HCAs, peers, and lanes.
+    pub fn allocated_qp_count(&self) -> usize {
+        let Ok(guard) = self.state.lock() else {
+            return 0;
+        };
+        let ProxyRunState::Idle(ref core) = *guard else {
+            return 0;
+        };
+        core.hcas
+            .iter()
+            .flat_map(|h| h.qp.iter().flat_map(|lanes| lanes.iter()))
+            .filter(|q| q.is_some())
+            .count()
     }
 
     pub fn local_blob(&self) -> Result<[u8; ROCE_BLOB_BYTES], String> {

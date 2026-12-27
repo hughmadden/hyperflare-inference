@@ -509,7 +509,21 @@ pub fn validate_deployment(
     if ranks == 0 {
         return Err(invalid("deployment has no ranks"));
     }
-    if body.tensor_parallel != 0 && body.tensor_parallel != ranks {
+    let topology = match &body.cluster {
+        Some(cluster) => runtime::ClusterTopology::try_from(cluster.topology)
+            .map_err(|_| invalid("unknown cluster topology"))?,
+        None => runtime::ClusterTopology::TopologyUnspecified,
+    };
+    if topology == runtime::ClusterTopology::TopologyHubSpoke {
+        // Hub-and-spoke tracks three distinct widths:
+        // physical_world = ranks (1 + peer_group_size), model_tp = tensor_parallel (1 or 0),
+        // expert_tp = peer_group_size.
+        if body.tensor_parallel != 0 && body.tensor_parallel != 1 {
+            return Err(invalid(
+                "hub-spoke deployment requires coordinator model tensor_parallel of 1 (or 0), distinct from physical world size",
+            ));
+        }
+    } else if body.tensor_parallel != 0 && body.tensor_parallel != ranks {
         return Err(invalid("tensor-parallel size differs from the rank count"));
     }
     if !body.rank_architectures.is_empty() {
@@ -528,11 +542,20 @@ pub fn validate_deployment(
                     "per-rank architecture must name a compute capability",
                 ));
             }
+            if topology != runtime::ClusterTopology::TopologyHubSpoke
+                && entry.architecture != body.architecture
+            {
+                return Err(invalid(
+                    "symmetric deployment rank_architectures must match deployment architecture",
+                ));
+            }
         }
     }
     if let Some(cluster) = &body.cluster {
-        let topology = runtime::ClusterTopology::try_from(cluster.topology)
-            .map_err(|_| invalid("unknown cluster topology"))?;
+        for &raw_role in &cluster.rank_roles {
+            let _ = runtime::RankRole::try_from(raw_role)
+                .map_err(|_| invalid("unknown cluster rank role"))?;
+        }
         if topology == runtime::ClusterTopology::TopologyHubSpoke {
             let expected_world = 1u32
                 .checked_add(cluster.peer_group_size)
@@ -561,10 +584,21 @@ pub fn validate_deployment(
                     ));
                 }
             }
-        } else if !cluster.rank_roles.is_empty() && cluster.rank_roles.len() != ranks as usize {
-            return Err(invalid(
-                "cluster rank_roles length must match deployment rank count",
-            ));
+        } else if !cluster.rank_roles.is_empty() {
+            if cluster.rank_roles.len() != ranks as usize {
+                return Err(invalid(
+                    "cluster rank_roles length must match deployment rank count",
+                ));
+            }
+            if cluster
+                .rank_roles
+                .iter()
+                .any(|&r| r != runtime::RankRole::Unspecified as i32)
+            {
+                return Err(invalid(
+                    "symmetric deployment cannot assign hub-spoke rank roles",
+                ));
+            }
         }
     }
     for (position, commitment) in body.ranks.iter().enumerate() {
@@ -933,6 +967,8 @@ pub fn validate_rank(
     if body.rank >= ranks {
         return Err(invalid("rank id is outside its deployment"));
     }
+    let _ = runtime::RankRole::try_from(body.role)
+        .map_err(|_| invalid("unknown rank body role"))?;
     if body.context.is_none() {
         return Err(invalid("rank has no CUDA context description"));
     }
@@ -4403,7 +4439,7 @@ mod hub_spoke_tests {
                 wire::RankArchitecture { architecture: vec![12, 1] },
                 wire::RankArchitecture { architecture: vec![12, 1] },
             ],
-            tensor_parallel: 3,
+            tensor_parallel: 1,
             contract: Some(runtime::ServingContract::default()),
             cluster: Some(runtime::Cluster {
                 world: 3,
@@ -4500,8 +4536,27 @@ mod hub_spoke_tests {
         assert!(validate_deployment(&core, &bad_arch, &mut Catalog::new()).is_err());
 
         // Non-ascending owner_ranks fails closed.
-        let mut bad_owner = dep;
+        let mut bad_owner = dep.clone();
         bad_owner.engram.as_mut().unwrap().owner_ranks = vec![1, 0];
         assert!(validate_deployment(&core, &bad_owner, &mut Catalog::new()).is_err());
+
+        // Conflating tensor_parallel with physical world size (3 instead of 0/1) fails closed.
+        let mut bad_tp = dep.clone();
+        bad_tp.tensor_parallel = 3;
+        assert!(validate_deployment(&core, &bad_tp, &mut Catalog::new()).is_err());
+
+        // Unknown RankRole fails closed.
+        let mut bad_enum = dep.clone();
+        bad_enum.cluster.as_mut().unwrap().rank_roles[2] = 99;
+        assert!(validate_deployment(&core, &bad_enum, &mut Catalog::new()).is_err());
+
+        // Mixed rank_architectures on a symmetric topology fails closed.
+        let mut bad_sym = dep;
+        bad_sym.cluster.as_mut().unwrap().topology =
+            runtime::ClusterTopology::TopologyTensorParallel as i32;
+        bad_sym.cluster.as_mut().unwrap().peer_group_size = 0;
+        bad_sym.cluster.as_mut().unwrap().rank_roles.clear();
+        bad_sym.tensor_parallel = 3;
+        assert!(validate_deployment(&core, &bad_sym, &mut Catalog::new()).is_err());
     }
 }

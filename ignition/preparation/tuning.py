@@ -483,13 +483,14 @@ class RecordedPreparationSession(PreparationSession):
                 "candidate_reserved_bytes": arena.nbytes,
                 "pending_persistent_bytes": envelope.pending_persistent_nbytes}
 
-    def _check_tuning_cancelled(self, *, entry=False, reconciling=False):
+    def _check_tuning_cancelled(self, *, entry=False, reconciling=False, coordinator=None):
         """Sample once per shared boundary. Only serving ranks replay selections."""
         cancelled = self.is_cancelled()
+        coord = self._coordinator if coordinator is None else coordinator
         if self._replica_coordinator is not None and not reconciling:
             cancelled = any(self._replica_coordinator.gather(cancelled))
-        elif self._coordinator is not None and len(self._coordinator.ranks) > 1:
-            cancelled = self._coordinator.tuning_cancelled(cancelled)
+        elif coord is not None and len(coord.ranks) > 1:
+            cancelled = coord.tuning_cancelled(cancelled)
         if cancelled:
             if entry:
                 raise RuntimeError("full serving preparation requires enabled, uncancelled b12x tuning")
@@ -510,6 +511,7 @@ class RecordedPreparationSession(PreparationSession):
             active_cohort = None
             heterogeneous_cohorts = False
             cohort_group = None
+            cohort_coord = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
@@ -542,7 +544,7 @@ class RecordedPreparationSession(PreparationSession):
                         shard_rank = self.tuning_replica.index
                         shard_ranks = tuple(range(self.tuning_replica.replicas))
                     self.configure_tuning_shard(shard_rank, shard_ranks)
-            elif self.autotune and self._coordinator is not None:
+            elif self._coordinator is not None:
                 import torch.distributed as dist
 
                 local_rank = dist.get_rank()
@@ -558,25 +560,38 @@ class RecordedPreparationSession(PreparationSession):
                     cohorts = build_tuning_cohorts(reports)
                     if len(cohorts) > 1:
                         heterogeneous_cohorts = True
+                        # Every rank must create every multi-rank subgroup in identical global order.
+                        if hasattr(self._coordinator, "ensure_all_subgroups"):
+                            self._coordinator.ensure_all_subgroups(cohorts)
+                        else:
+                            for cohort in sorted(cohorts, key=lambda c: tuple(c.ranks)):
+                                if len(cohort.ranks) > 1 and cohort.ranks != self._coordinator.ranks:
+                                    self._coordinator.ensure_subgroup(cohort.ranks)
                         active_cohort = cohort_for_rank(cohorts, local_rank)
-                        cohort_group = self._coordinator.ensure_subgroup(active_cohort.ranks)
                         if len(active_cohort.ranks) > 1:
-                            self._sharded = self._coordinator.cohort_same_on_every_rank(
-                                active_cohort.ranks,
-                                (torch.cuda.get_device_properties(self.device.ordinal).name,
-                                 _local_tuning_catalog(requests)),
-                            )
-                            if self._coordinator.spans_hosts:
-                                self._coordinator.cohort_share_selections(
-                                    active_cohort.ranks, self.selection_cache()
+                            cohort_group = self._coordinator.ensure_subgroup(active_cohort.ranks)
+                            if hasattr(self._coordinator, "subgroup_coordinator"):
+                                cohort_coord = self._coordinator.subgroup_coordinator(active_cohort.ranks)
+                            else:
+                                cohort_coord = self._coordinator
+                            if self.autotune:
+                                self._sharded = self._coordinator.cohort_same_on_every_rank(
+                                    active_cohort.ranks,
+                                    (torch.cuda.get_device_properties(self.device.ordinal).name,
+                                     _local_tuning_catalog(requests)),
                                 )
-                            if self._sharded:
-                                shard_rank = active_cohort.ranks.index(local_rank)
-                                shard_ranks = active_cohort.ranks
-                                self.configure_tuning_shard(shard_rank, shard_ranks)
+                                if self._coordinator.spans_hosts:
+                                    self._coordinator.cohort_share_selections(
+                                        active_cohort.ranks, self.selection_cache()
+                                    )
+                                if self._sharded:
+                                    # b12x requires the physical rank to belong to the sorted shard tuple.
+                                    shard_rank = local_rank
+                                    shard_ranks = active_cohort.ranks
+                                    self.configure_tuning_shard(shard_rank, shard_ranks)
                         else:
                             self._sharded = False
-                if not heterogeneous_cohorts:
+                if self.autotune and not heterogeneous_cohorts:
                     # Candidate shards must cover the same local races on every rank.
                     self._sharded = self._coordinator.same_on_every_rank(
                         (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
@@ -623,27 +638,35 @@ class RecordedPreparationSession(PreparationSession):
                 bounded = max(1, bounded)
             if bounded < self.compile_workers:
                 self.configure_compile_workers(bounded)
+            cross_reqs_global = False
+            local_reqs = ()
+            cross_reqs = ()
             if heterogeneous_cohorts and active_cohort is not None:
                 local_reqs, cross_reqs = partition_cross_cohort_requests(
                     requests, active_cohort.ranks
                 )
+                cross_catalog = self._coordinator.gather_tuning_metadata(
+                    lambda: (
+                        len(cross_reqs) > 0,
+                        tuple(sorted(r.name for r in cross_reqs)),
+                    )
+                )
+                cross_reqs_global = any(has_cross for has_cross, _ in cross_catalog)
                 local_jobs = self._jobs(local_reqs) if local_reqs else ()
                 job_plan = [(job, "cohort_local") for job in local_jobs]
-                if cross_reqs:
-                    # All cohorts execute cross-cohort collectives in one matched batch.
+                if cross_reqs_global:
+                    # Every rank enters the cross-cohort collective batch in lockstep,
+                    # even if its own local slice has no cross-cohort request.
                     job_plan.append((cross_reqs, "cross_cohort"))
             else:
                 job_plan = [(job, "ordinary") for job in self._jobs(requests)]
             with self._tuning_clocks():
                 for index, (job, phase_kind) in enumerate(job_plan, 1):
                     if phase_kind == "cohort_local":
-                        if len(active_cohort.ranks) > 1:
-                            orig_group, orig_ranks = self._coordinator.group, self._coordinator.ranks
-                            self._coordinator.group, self._coordinator.ranks = cohort_group, active_cohort.ranks
-                            try:
-                                result = self._prepare_job(job, progress=progress, autotune=self.autotune)
-                            finally:
-                                self._coordinator.group, self._coordinator.ranks = orig_group, orig_ranks
+                        if len(active_cohort.ranks) > 1 and cohort_coord is not None:
+                            result = cohort_coord.prepare(
+                                self, job, progress=progress, autotune=self.autotune
+                            )
                         else:
                             result = super().prepare(job, progress=progress, autotune=self.autotune)
                         if result is not None:
@@ -689,44 +712,91 @@ class RecordedPreparationSession(PreparationSession):
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)):
                 if heterogeneous_cohorts and active_cohort is not None:
-                    local_reqs, _ = partition_cross_cohort_requests(requests, active_cohort.ranks)
-                    configs, changed = (
-                        self._coordinator.cohort_reconcile_selections(active_cohort.ranks, local_reqs)
-                        if len(active_cohort.ranks) > 1 and local_reqs
-                        else ({}, False)
-                    )
-                    reconcile_jobs = self._jobs(local_reqs) if changed else ()
-                    reconcile_group = cohort_group
-                    reconcile_ranks = active_cohort.ranks
+                    if len(active_cohort.ranks) > 1 and local_reqs and cohort_coord is not None:
+                        configs, changed = self._coordinator.cohort_reconcile_selections(
+                            active_cohort.ranks, local_reqs
+                        )
+                        reconcile_jobs = self._jobs(local_reqs) if changed else ()
+                        if changed:
+                            if shard_ranks is not None:
+                                self.configure_tuning_shard(0, (0,))
+                            try:
+                                for job in reconcile_jobs:
+                                    plans = {plan for request in job for plan in iter_plans(request)}
+                                    results.append(cohort_coord.prepare(
+                                        self,
+                                        job,
+                                        progress=progress,
+                                        autotune=self.autotune,
+                                        selected_configs={
+                                            plan: config for plan, config in configs.items() if plan in plans
+                                        },
+                                    ))
+                                    # Keep reconciliation cancellation votes strictly inside the cohort group.
+                                    self._check_tuning_cancelled(reconciling=True, coordinator=cohort_coord)
+                            except BaseException as error:
+                                primary = error
+                                raise
+                            finally:
+                                if shard_ranks is not None and not cuda_work_quarantined():
+                                    try:
+                                        self.configure_tuning_shard(shard_rank, shard_ranks)
+                                    except BaseException as error:
+                                        _cleanup_failures("tuning shard reset failed", [error], primary=primary)
+                    if cross_reqs_global:
+                        cross_configs, cross_changed = self._coordinator.reconcile_selections(cross_reqs)
+                        if cross_changed:
+                            if shard_ranks is not None:
+                                self.configure_tuning_shard(0, (0,))
+                            try:
+                                plans = {plan for request in cross_reqs for plan in iter_plans(request)}
+                                results.append(self._coordinator.prepare(
+                                    self,
+                                    cross_reqs,
+                                    progress=progress,
+                                    autotune=self.autotune,
+                                    selected_configs={
+                                        plan: config for plan, config in cross_configs.items() if plan in plans
+                                    },
+                                ))
+                                self._check_tuning_cancelled(reconciling=True, coordinator=self._coordinator)
+                            except BaseException as error:
+                                primary = error
+                                raise
+                            finally:
+                                if shard_ranks is not None and not cuda_work_quarantined():
+                                    try:
+                                        self.configure_tuning_shard(shard_rank, shard_ranks)
+                                    except BaseException as error:
+                                        _cleanup_failures("tuning shard reset failed", [error], primary=primary)
                 else:
                     configs, changed = self._coordinator.reconcile_selections(requests)
                     reconcile_jobs = self._jobs(requests) if changed else ()
-                    reconcile_group = self._coordinator.group
-                    reconcile_ranks = self._coordinator.ranks
-                if changed:
-                    if shard_ranks is not None:
-                        self.configure_tuning_shard(0, (0,))
-                    try:
-                        for job in reconcile_jobs:
-                            plans = {plan for request in job for plan in iter_plans(request)}
-                            orig_group, orig_ranks = self._coordinator.group, self._coordinator.ranks
-                            self._coordinator.group, self._coordinator.ranks = reconcile_group, reconcile_ranks
-                            try:
-                                results.append(self._coordinator.prepare(self, job, progress=progress,
+                    if changed:
+                        if shard_ranks is not None:
+                            self.configure_tuning_shard(0, (0,))
+                        try:
+                            for job in reconcile_jobs:
+                                plans = {plan for request in job for plan in iter_plans(request)}
+                                results.append(self._coordinator.prepare(
+                                    self,
+                                    job,
+                                    progress=progress,
                                     autotune=self.autotune,
-                                    selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
-                            finally:
-                                self._coordinator.group, self._coordinator.ranks = orig_group, orig_ranks
-                            self._check_tuning_cancelled(reconciling=True)
-                    except BaseException as error:
-                        primary = error
-                        raise
-                    finally:
-                        if shard_ranks is not None and not cuda_work_quarantined():
-                            try:
-                                self.configure_tuning_shard(shard_rank, shard_ranks)
-                            except BaseException as error:
-                                _cleanup_failures("tuning shard reset failed", [error], primary=primary)
+                                    selected_configs={
+                                        plan: config for plan, config in configs.items() if plan in plans
+                                    },
+                                ))
+                                self._check_tuning_cancelled(reconciling=True)
+                        except BaseException as error:
+                            primary = error
+                            raise
+                        finally:
+                            if shard_ranks is not None and not cuda_work_quarantined():
+                                try:
+                                    self.configure_tuning_shard(shard_rank, shard_ranks)
+                                except BaseException as error:
+                                    _cleanup_failures("tuning shard reset failed", [error], primary=primary)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
             for request in requests:
@@ -740,11 +810,14 @@ class RecordedPreparationSession(PreparationSession):
             if (self._coordinator is not None
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)):
                 if heterogeneous_cohorts and active_cohort is not None:
-                    if len(active_cohort.ranks) > 1 and self._sharded:
-                        local_reqs, _ = partition_cross_cohort_requests(requests, active_cohort.ranks)
-                        local_names = {r.name for r in local_reqs}
+                    local_names = {r.name for r in local_reqs}
+                    cross_names = {r.name for r in cross_reqs}
+                    if len(active_cohort.ranks) > 1 and (self._sharded or not self.autotune):
                         cohort_selections = [s for s in selections if s["name"] in local_names]
                         self._coordinator.cohort_agree_selections(active_cohort.ranks, cohort_selections)
+                    if cross_reqs_global:
+                        cross_selections = [s for s in selections if s["name"] in cross_names]
+                        self._coordinator.agree_selections(cross_selections)
                 elif self._sharded or self._coordinator.spans_hosts:
                     self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"

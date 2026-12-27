@@ -1595,6 +1595,23 @@ enum AdminCommand {
         state: Option<Arc<crate::engram::EngramOverlayState>>,
         reply: mpsc::SyncSender<Result<()>>,
     },
+    PinNamedCheckpoint {
+        id: String,
+        key: flare_selene::PrefixKey,
+        metadata_json: Option<String>,
+        reply: mpsc::SyncSender<Result<flare_selene::NamedPinStatus>>,
+    },
+    UnpinNamedCheckpoint {
+        id: String,
+        reply: mpsc::SyncSender<Result<bool>>,
+    },
+    ListNamedCheckpoints(mpsc::SyncSender<Result<Vec<flare_selene::NamedCheckpointPin>>>),
+    GetNamedCheckpoint {
+        id: String,
+        reply: mpsc::SyncSender<Result<Option<flare_selene::NamedCheckpointPin>>>,
+    },
+    NamedCheckpointDir(mpsc::SyncSender<Result<Option<std::path::PathBuf>>>),
+    DrainNamedPinOutcomes(mpsc::SyncSender<Result<Vec<flare_selene::NamedPinOutcome>>>),
 }
 
 enum WorkerMessage {
@@ -2991,6 +3008,43 @@ impl ModelRuntime {
                 ),
             })?;
         Ok(generations)
+    }
+
+    pub(crate) fn pin_named_checkpoint(
+        &self,
+        id: String,
+        key: flare_selene::PrefixKey,
+        metadata_json: Option<String>,
+    ) -> Result<flare_selene::NamedPinStatus> {
+        self.admin_request(|reply| AdminCommand::PinNamedCheckpoint {
+            id,
+            key,
+            metadata_json,
+            reply,
+        })
+    }
+
+    pub(crate) fn unpin_named_checkpoint(&self, id: String) -> Result<bool> {
+        self.admin_request(|reply| AdminCommand::UnpinNamedCheckpoint { id, reply })
+    }
+
+    pub(crate) fn list_named_checkpoints(&self) -> Result<Vec<flare_selene::NamedCheckpointPin>> {
+        self.admin_request(AdminCommand::ListNamedCheckpoints)
+    }
+
+    pub(crate) fn get_named_checkpoint(
+        &self,
+        id: String,
+    ) -> Result<Option<flare_selene::NamedCheckpointPin>> {
+        self.admin_request(|reply| AdminCommand::GetNamedCheckpoint { id, reply })
+    }
+
+    pub(crate) fn named_checkpoint_dir(&self) -> Result<Option<std::path::PathBuf>> {
+        self.admin_request(AdminCommand::NamedCheckpointDir)
+    }
+
+    pub(crate) fn drain_named_pin_outcomes(&self) -> Result<Vec<flare_selene::NamedPinOutcome>> {
+        self.admin_request(AdminCommand::DrainNamedPinOutcomes)
     }
 
     pub(crate) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
@@ -4970,6 +5024,71 @@ impl<'a> Worker<'a> {
                 } else {
                     Ok(())
                 }
+            }
+            AdminCommand::PinNamedCheckpoint {
+                id,
+                key,
+                metadata_json,
+                reply,
+            } => {
+                let result = match self.store.as_mut() {
+                    Some(store) if store.named_checkpoint_dir().is_some() => store
+                        .pin_named_checkpoint(&id, key, metadata_json)
+                        .map_err(Error::from),
+                    _ => Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "durable named checkpoints require --prefix-cache-disk L3 disk store",
+                    )),
+                };
+                let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::UnpinNamedCheckpoint { id, reply } => {
+                let result = match self.store.as_mut() {
+                    Some(store) if store.named_checkpoint_dir().is_some() => {
+                        store.unpin_named_checkpoint(&id).map_err(Error::from)
+                    }
+                    _ => Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "durable named checkpoints require --prefix-cache-disk L3 disk store",
+                    )),
+                };
+                let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::ListNamedCheckpoints(reply) => {
+                let result = Ok(self
+                    .store
+                    .as_ref()
+                    .map(|store| store.list_named_checkpoints())
+                    .unwrap_or_default());
+                let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::GetNamedCheckpoint { id, reply } => {
+                let result = Ok(self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.get_named_checkpoint(&id)));
+                let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::NamedCheckpointDir(reply) => {
+                let result = Ok(self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.named_checkpoint_dir()));
+                let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::DrainNamedPinOutcomes(reply) => {
+                let result = Ok(self
+                    .store
+                    .as_mut()
+                    .map(|store| store.take_named_pin_outcomes())
+                    .unwrap_or_default());
+                let _ = reply.send(result);
+                Ok(())
             }
             AdminCommand::Wake(reply) => {
                 if self.pending_cache_reset.is_some() {

@@ -68,6 +68,25 @@ pub fn collectives(transport: &Arc<RoceTransport>) -> CollectiveHandle {
 /// Open this rank's transport over the fabric every rank discovered, from their endpoint lists in
 /// rank order.
 #[cfg(target_os = "linux")]
+fn effective_routing(owner: &NativeModel, routing: &Routing) -> Result<Routing, Failure> {
+    let mut out = routing.clone();
+    if let Some(cluster) = owner.cluster()
+        && cluster.topology == flare_helios::runtime_core::wire::ClusterTopology::TopologyHubSpoke
+    {
+        let required = Shape::from_cluster_topology(cluster.topology);
+        if out.shape != Shape::Mesh && out.shape != required {
+            return Err(format!(
+                "signed hub-and-spoke deployment requires {:?} RoCE topology; cannot override with {:?}",
+                required, out.shape
+            )
+            .into());
+        }
+        out.shape = required;
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
 fn open(
     owner: &NativeModel,
     fabric: &flare_helios::execution::roce_fabric::Fabric,
@@ -227,6 +246,7 @@ pub fn rank_zero(
 
         let phase = progress.phase("Connect RoCE transport", None);
         // Every rank learns every rank's devices and the shape, then plans the same routes from them.
+        let routing = effective_routing(owner, &routing)?;
         let fabric = roce_fabric::discover(&routing.roce)?;
         let shapes = rendezvous::share_records(&mut streams, shape_record(&routing))?;
         agree_shape(&shapes, &routing)?;
@@ -237,10 +257,17 @@ pub fn rank_zero(
         transport.connect(&records)?;
         rendezvous::await_connected(&mut streams)?;
         phase.finish(connected(&transport));
+        let is_hub_spoke = owner.cluster().is_some_and(|c| {
+            c.topology == flare_helios::runtime_core::wire::ClusterTopology::TopologyHubSpoke
+        });
         let phase = progress.phase("Join host prefix stores", None);
-        match flare_helios::offload::shard::join_rank_zero(owner.offload(), &mut streams)? {
-            Some(summary) => phase.finish(summary),
-            None => phase.finish("none"),
+        if is_hub_spoke {
+            phase.finish("hub-spoke (coordinator-local)");
+        } else {
+            match flare_helios::offload::shard::join_rank_zero(owner.offload(), &mut streams)? {
+                Some(summary) => phase.finish(summary),
+                None => phase.finish("none"),
+            }
         }
         Ok(Joined {
             streams,
@@ -269,6 +296,7 @@ pub fn peer(
         let mut stream = stream;
 
         let phase = progress.phase("Connect RoCE transport", None);
+        let routing = effective_routing(owner, &routing)?;
         let fabric = roce_fabric::discover(&routing.roce)?;
         let shapes =
             rendezvous::exchange_record(&mut stream, &shape_record(&routing), cluster.world)?;

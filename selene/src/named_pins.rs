@@ -13,13 +13,27 @@
 //! these manifests and re-pins every complete chain before eviction or serving begins.
 
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 use crate::{Error, PrefixKey, Result, geometry::invalid};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Error from persisting a named pin manifest, recording whether `rename` already
+/// exposed the new file on disk (so callers retain pins on post-rename sync errors).
+#[derive(Debug)]
+pub struct ManifestWriteError {
+    pub error: Error,
+    pub renamed: bool,
+}
 
 /// Subdirectory inside `--prefix-cache-disk` holding named checkpoint pin manifests.
 pub const NAMED_PINS_SUBDIR: &str = "named_pins";
@@ -113,10 +127,19 @@ fn ensure_not_symlink(path: &Path) -> Result<()> {
     }
 }
 
+fn open_readonly_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.open(path)
+}
+
 fn ensure_pins_dir(base_dir: &Path) -> Result<PathBuf> {
     ensure_not_symlink(base_dir)?;
     let dir = pins_dir(base_dir);
     ensure_not_symlink(&dir)?;
+    let existed = dir.exists();
     fs::create_dir_all(&dir).map_err(|err| {
         Error::caused_by(
             format!("create named checkpoint directory {}", dir.display()),
@@ -136,12 +159,16 @@ fn ensure_pins_dir(base_dir: &Path) -> Result<PathBuf> {
             dir.display()
         )));
     }
+    if !existed {
+        // Persist the new `named_pins` directory entry in its parent directory.
+        sync_dir(base_dir)?;
+    }
     Ok(dir)
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> Result<()> {
-    let handle = File::open(dir).map_err(|err| {
+pub fn sync_dir_durable(dir: &Path) -> Result<()> {
+    let handle = open_readonly_nofollow(dir).map_err(|err| {
         Error::caused_by(
             format!("open named checkpoint directory {} for sync", dir.display()),
             err,
@@ -156,19 +183,34 @@ fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Result<()> {
+pub fn sync_dir_durable(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fsync one committed file on disk prior to publishing its pin manifest.
+fn sync_dir(dir: &Path) -> Result<()> {
+    sync_dir_durable(dir)
+}
+
+/// Fsync one committed file on disk (with `O_NOFOLLOW`) prior to publishing its pin manifest.
 pub fn sync_file_durable(path: &Path) -> Result<()> {
-    ensure_not_symlink(path)?;
-    let file = File::open(path).map_err(|err| {
+    let file = open_readonly_nofollow(path).map_err(|err| {
         Error::caused_by(
             format!("open checkpoint record {} for sync", path.display()),
             err,
         )
     })?;
+    let meta = file.metadata().map_err(|err| {
+        Error::caused_by(
+            format!("inspect checkpoint record {} for sync", path.display()),
+            err,
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(invalid(format!(
+            "checkpoint record path {} is not a regular file",
+            path.display()
+        )));
+    }
     file.sync_all().map_err(|err| {
         Error::caused_by(
             format!("sync checkpoint record {}", path.display()),
@@ -177,25 +219,42 @@ pub fn sync_file_durable(path: &Path) -> Result<()> {
     })
 }
 
-/// Atomically persist a pin manifest (`tmp` + `fsync` + `rename` + dir `fsync`).
-pub fn write_pin_manifest(base_dir: &Path, pin: &NamedCheckpointPin) -> Result<PathBuf> {
-    validate_pin_id(&pin.id)?;
-    validate_metadata_json(pin.metadata_json.as_deref())?;
+/// Atomically persist a pin manifest using an exclusively created unique temp file,
+/// `O_NOFOLLOW`, `fsync`, atomic `rename`, and directory `fsync`.
+pub fn write_pin_manifest_checked(
+    base_dir: &Path,
+    pin: &NamedCheckpointPin,
+) -> std::result::Result<PathBuf, ManifestWriteError> {
+    let pre = |error: Error| ManifestWriteError {
+        error,
+        renamed: false,
+    };
+    validate_pin_id(&pin.id).map_err(pre)?;
+    validate_metadata_json(pin.metadata_json.as_deref()).map_err(pre)?;
     if pin.version != NAMED_PIN_SCHEMA_VERSION {
-        return Err(invalid(format!(
+        return Err(pre(invalid(format!(
             "unsupported named checkpoint manifest version {}",
             pin.version
-        )));
+        ))));
     }
-    let dir = ensure_pins_dir(base_dir)?;
+    let dir = ensure_pins_dir(base_dir).map_err(pre)?;
     let encoded = encode_pin_json(pin);
-    let tmp_path = dir.join(format!(".{}.json.tmp", pin.id));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{}.{}.{:x}.json.tmp", pin.id, std::process::id(), seq));
     let final_path = dir.join(format!("{}.json", pin.id));
-    ensure_not_symlink(&tmp_path)?;
-    ensure_not_symlink(&final_path)?;
+    ensure_not_symlink(&final_path).map_err(pre)?;
 
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        pre(Error::caused_by(
+            format!("create temp named checkpoint manifest {}", tmp_path.display()),
+            err,
+        ))
+    })?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
         file.write_all(encoded.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -204,13 +263,24 @@ pub fn write_pin_manifest(base_dir: &Path, pin: &NamedCheckpointPin) -> Result<P
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(Error::caused_by(
+        return Err(pre(Error::caused_by(
             format!("write named checkpoint manifest {}", final_path.display()),
             err,
-        ));
+        )));
     }
-    sync_dir(&dir)?;
+    if let Err(error) = sync_dir(&dir) {
+        // Rename succeeded, so the manifest is already visible on disk.
+        return Err(ManifestWriteError {
+            error,
+            renamed: true,
+        });
+    }
     Ok(final_path)
+}
+
+/// Atomically persist a pin manifest (`tmp` + `fsync` + `rename` + dir `fsync`).
+pub fn write_pin_manifest(base_dir: &Path, pin: &NamedCheckpointPin) -> Result<PathBuf> {
+    write_pin_manifest_checked(base_dir, pin).map_err(|e| e.error)
 }
 
 /// Remove a pin manifest and fsync the parent directory. Returns `true` if a file was removed.
@@ -302,12 +372,32 @@ pub fn scan_pin_manifests(base_dir: &Path) -> Result<Vec<NamedCheckpointPin>> {
         let Some(stem) = file_name.strip_suffix(".json") else {
             continue;
         };
-        let raw = fs::read_to_string(&path).map_err(|err| {
-            Error::caused_by(
-                format!("read named checkpoint manifest {}", path.display()),
-                err,
-            )
-        })?;
+        let raw = {
+            use std::io::Read as _;
+            let mut file = open_readonly_nofollow(&path).map_err(|err| {
+                Error::caused_by(
+                    format!("open named checkpoint manifest {}", path.display()),
+                    err,
+                )
+            })?;
+            let file_meta = file.metadata().map_err(|err| {
+                Error::caused_by(
+                    format!("inspect named checkpoint manifest {}", path.display()),
+                    err,
+                )
+            })?;
+            if !file_meta.is_file() {
+                continue;
+            }
+            let mut buf = String::new();
+            file.read_to_string(&mut buf).map_err(|err| {
+                Error::caused_by(
+                    format!("read named checkpoint manifest {}", path.display()),
+                    err,
+                )
+            })?;
+            buf
+        };
         let pin = decode_pin_json(&raw).map_err(|err| {
             invalid(format!(
                 "invalid named checkpoint manifest {}: {err}",

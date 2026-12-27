@@ -3817,6 +3817,10 @@ impl HostStore for CompositeStore {
         self.disk.get_named_checkpoint(id)
     }
 
+    fn take_named_pin_outcomes(&mut self) -> Vec<crate::store::NamedPinOutcome> {
+        self.disk.take_named_pin_outcomes()
+    }
+
     fn named_checkpoint_dir(&self) -> Option<std::path::PathBuf> {
         self.disk.named_checkpoint_dir()
     }

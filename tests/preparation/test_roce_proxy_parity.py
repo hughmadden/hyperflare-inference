@@ -446,6 +446,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     rt._threads = 512
     rt._recv_base = rt._flag_base = rt._send_base = rt._ctrl_base = 0
     rt._epoch_address = rt._ring2_step1_ready_address = rt._ring2_step2_ready_address = 0
+    rt._oneshot_ready_address = 0
     rt._poison_address = 0
     rt.spin_limit = 1
     rt._counter_addresses = lambda gb: (0, 0)
@@ -472,6 +473,27 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     bf16_768k = torch.empty((96, 4096), dtype=torch.bfloat16)  # 768 KiB -> two-shot
     rt._run_prepared_all_reduce(bf16_768k, prepared=prepared, out=torch.empty_like(bf16_768k), stream=None)
     assert calls[-1][0] is twoshot_sentinel
+
+    # Forced selected_config.algorithm dispatches genuinely distinct oneshot vs twoshot kernels.
+    oneshot_calls = []
+    prepared_algo = SimpleNamespace(
+        **{
+            **prepared.__dict__,
+            "reduce_launchers": {
+                torch.bfloat16: oneshot_fp16_sentinel,
+                torch.float16: lambda *a, **kw: oneshot_calls.append(a),
+            },
+            "selected_config": SimpleNamespace(algorithm="oneshot"),
+        }
+    )
+    rt._run_prepared_all_reduce(fp16_512k, prepared=prepared_algo, out=torch.empty_like(fp16_512k), stream=None)
+    assert len(oneshot_calls) == 1
+    prepared_twoshot = SimpleNamespace(
+        **{**prepared.__dict__, "selected_config": SimpleNamespace(algorithm="twoshot")}
+    )
+    calls_before = len(calls)
+    rt._run_prepared_all_reduce(bf16_512k, prepared=prepared_twoshot, out=torch.empty_like(bf16_512k), stream=None)
+    assert len(calls) == calls_before + 1 and calls[-1][0] is twoshot_sentinel
 
     # 1. 2D column-sharded gather_shards dispatches to ring_ag with col_row_packs > 0.
     shard_2d = torch.empty((64, 512), dtype=torch.bfloat16)  # 64 KiB shard -> 256 KiB gathered

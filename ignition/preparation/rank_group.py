@@ -361,19 +361,24 @@ class PreparedRankGroup:
         self.close()
 
 
-def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None, ranks=None, checkpoint=None):
+def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None, ranks=None, checkpoint=None,
+                  rank_assignments=None):
     """Prepare every rank before returning a root-owned native handoff.
 
     This function owns the process's Gloo group and must run in the main thread.
     Peer failure or unconfirmed CUDA drain terminates this process and its peers.
     `ranks` is rank zero's rendezvous when every rank runs on its own host; its
     peers resolve `checkpoint` locally and, for export, prepare into their own core storage.
+    `rank_assignments` supplies optional per-rank ``(config, prepare)`` pairs for multi-host
+    heterogeneous deployments (forwarded to ``ranks.prepare``).
     """
     import flare_heliopause
 
     if ranks is not None:
         return ranks.prepare(snapshot, config, prepare, checkpoint=checkpoint, progress=progress,
-                             core_storage=core_storage)
+                             core_storage=core_storage, rank_assignments=rank_assignments)
+    if rank_assignments is not None:
+        raise NotImplementedError("rank_assignments requires multi-host rendezvous (`ranks`)")
 
     if dist.is_initialized():
         raise RuntimeError("rank preparation requires exclusive ownership of the control group")

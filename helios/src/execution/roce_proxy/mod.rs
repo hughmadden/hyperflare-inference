@@ -22,6 +22,6 @@ pub use abi::{
     RoceLayout, RoceSeqAbi, roce_layout_for_abi,
 };
 #[cfg(feature = "roce")]
-pub use engine::RoceProxy;
+pub use engine::{HUB_SPOKE_WATCHDOG_TIMEOUT, PeerLayout, RoceProxy};
 #[cfg(feature = "roce")]
 pub use verbs::{LiveVerbs, VerbsBackend, ensure_libibverbs};

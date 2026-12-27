@@ -16873,6 +16873,30 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                 AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
+                AdminCommand::PinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::UnpinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::ListNamedCheckpoints(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::GetNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::NamedCheckpointDir(reply) => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::DrainNamedPinOutcomes(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
             }
         }
     });
@@ -17274,6 +17298,30 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                 }
                 AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                AdminCommand::PinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::UnpinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::ListNamedCheckpoints(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::GetNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::NamedCheckpointDir(reply) => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::DrainNamedPinOutcomes(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
                 }
             }
         }
@@ -17794,6 +17842,30 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                 AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
+                AdminCommand::PinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::UnpinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::ListNamedCheckpoints(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::GetNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::NamedCheckpointDir(reply) => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::DrainNamedPinOutcomes(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
             }
         }
     });
@@ -18148,6 +18220,30 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                 }
                 AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                AdminCommand::PinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::UnpinNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "named checkpoints unavailable in mock test",
+                    )));
+                }
+                AdminCommand::ListNamedCheckpoints(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::GetNamedCheckpoint { reply, .. } => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::NamedCheckpointDir(reply) => {
+                    let _ = reply.send(Ok(None));
+                }
+                AdminCommand::DrainNamedPinOutcomes(reply) => {
+                    let _ = reply.send(Ok(Vec::new()));
                 }
             }
         }
@@ -19694,6 +19790,30 @@ impl ControlledWakeHarness {
                     }
                     AdminCommand::SetEngramOverlay { reply, .. } => {
                         let _ = reply.send(Ok(()));
+                    }
+                    AdminCommand::PinNamedCheckpoint { reply, .. } => {
+                        let _ = reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "named checkpoints unavailable in mock test",
+                        )));
+                    }
+                    AdminCommand::UnpinNamedCheckpoint { reply, .. } => {
+                        let _ = reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "named checkpoints unavailable in mock test",
+                        )));
+                    }
+                    AdminCommand::ListNamedCheckpoints(reply) => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    AdminCommand::GetNamedCheckpoint { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    AdminCommand::NamedCheckpointDir(reply) => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    AdminCommand::DrainNamedPinOutcomes(reply) => {
+                        let _ = reply.send(Ok(Vec::new()));
                     }
                 }
             }

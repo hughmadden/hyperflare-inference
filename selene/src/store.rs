@@ -289,6 +289,15 @@ pub struct StoreStats {
     pub spill_skipped_unprofitable_bytes: [u64; 2],
 }
 
+/// Terminal completion of a queued pending named checkpoint pin operation.
+#[derive(Debug)]
+pub struct NamedPinOutcome {
+    pub id: String,
+    pub generation: u64,
+    pub key: PrefixKey,
+    pub result: Result<crate::NamedCheckpointPin>,
+}
+
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreOutcome {
@@ -481,6 +490,10 @@ pub trait HostStore {
     /// Look up one active durable named checkpoint pin by opaque caller identifier.
     fn get_named_checkpoint(&self, _id: &str) -> Option<crate::NamedCheckpointPin> {
         None
+    }
+    /// Drain terminal outcomes for previously queued `NamedPinStatus::Pending` requests.
+    fn take_named_pin_outcomes(&mut self) -> Vec<NamedPinOutcome> {
+        Vec::new()
     }
     /// Return the underlying `--prefix-cache-disk` directory when backed by local disk.
     fn named_checkpoint_dir(&self) -> Option<std::path::PathBuf> {

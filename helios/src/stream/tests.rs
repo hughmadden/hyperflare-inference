@@ -422,16 +422,78 @@ fn fork_and_checkpoint_fail_closed_on_all_five_unfed_sources() {
         )
         .unwrap();
     assert!(cp.persisted_on_disk);
-    assert_eq!(mgr.list_checkpoints().len(), 1);
-    assert!(mgr.get_checkpoint("cp-1", Some("other-model")).is_err());
+    assert_eq!(mgr.list_checkpoints("owner-a").len(), 1);
+    assert!(mgr.list_checkpoints("owner-b").is_empty());
+    assert!(mgr.get_checkpoint("owner-b", "cp-1", Some("model-x")).is_err());
+    assert!(mgr.delete_checkpoint("owner-b", "cp-1").is_err());
+    assert!(mgr.get_checkpoint("owner-a", "cp-1", Some("other-model")).is_err());
 
-    // Reopening StreamManager from disk restores checkpoint record automatically.
+    // Reopening StreamManager from disk restores owner-scoped checkpoint records automatically.
     let reopened = StreamManager::new(Some(dir.clone()));
-    assert_eq!(reopened.list_checkpoints().len(), 1);
-    reopened.delete_checkpoint("cp-1").unwrap();
-    assert!(reopened.list_checkpoints().is_empty());
+    assert_eq!(reopened.list_checkpoints("owner-a").len(), 1);
+    assert!(reopened.list_checkpoints("owner-b").is_empty());
+    assert!(reopened.delete_checkpoint("owner-b", "cp-1").is_err());
+    reopened.delete_checkpoint("owner-a", "cp-1").unwrap();
+    assert!(reopened.list_checkpoints("owner-a").is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_channel_marker_and_split_boundary_and_snapshot_restore_state() {
+    let mut cfg = StreamConfig {
+        channels: vec![ChannelMarkerConfig {
+            channel: Channel(1),
+            open_marker: "<ch1>".into(),
+            close_marker: "</ch1>".into(),
+            sampling: None,
+        }],
+        boundary_delimiters: vec!["END".into()],
+        ..StreamConfig::default()
+    };
+    cfg.tools = vec![json!({"type":"function","function":{"name":"lookup"}})];
+    let mut st = StreamState::new("s-inline".into(), "owner-a".into(), 1, cfg, vec![1]);
+    st.allow_channels = Some([Channel(0)].into_iter().collect());
+
+    // Single token piece `<ch1>secret` must block before leaking channel 1 content.
+    let blocked = st
+        .accept_speculative_block(&[(1, b"<ch1>secret".to_vec())], false, false, false)
+        .unwrap();
+    assert!(blocked.disallowed_channel_hit);
+    assert_eq!(blocked.accepted_tokens, 0);
+
+    // Split multi-char boundary delimiter `E` + `ND` triggers boundary hit.
+    let split = st
+        .accept_speculative_block(&[(2, b"E".to_vec()), (3, b"ND".to_vec()), (4, b"more".to_vec())], false, false, false)
+        .unwrap();
+    assert_eq!(split.boundary_hit.as_deref(), Some("END"));
+    assert_eq!(split.accepted_tokens, 2);
+
+    // Snapshot after partial marker `<ch` and restore preserves marker_tail & channel detection.
+    let mut st2 = make_state(Class::Interactive, CommitParityMode::Rollback);
+    st2.accept_speculative_block(&[(1, b"<ch".to_vec())], false, false, false)
+        .unwrap();
+    st2.save_snapshot("mid".into()).unwrap();
+    st2.accept_speculative_block(&[(2, b"junk".to_vec())], false, false, false)
+        .unwrap();
+    st2.restore_snapshot("mid").unwrap();
+    let after = st2
+        .accept_speculative_block(&[(3, b"1>hi".to_vec())], false, false, false)
+        .unwrap();
+    assert_eq!(after.active_channel, Channel(1));
+
+    // Telemetry rejects mismatched generation BEFORE subscribing.
+    assert!(matches!(
+        st2.subscribe_telemetry_for_generation(Some(999)),
+        Err(StreamError::Conflict(_))
+    ));
+    assert!(st2.subscribe_telemetry_for_generation(Some(st2.generation)).is_ok());
+
+    // Split DSML group opener before first invoke holds early tool results.
+    let mut parser = StreamDsmlParser::new(true, vec![], OutputStart::Content, vec![]);
+    let evs = parser.push_text("<｜DSML｜ calls>\n").unwrap();
+    assert!(evs.contains(&DsmlStreamEvent::GroupOpen));
+    assert!(parser.in_tool_group());
 }
 
 #[test]
@@ -568,4 +630,41 @@ async fn managed_streams_middleware_allows_exact_routes_and_rejects_malformed() 
         assert_eq!(code, expected, "{method} {uri} -> {status_line}");
     }
     server.abort();
+}
+
+#[test]
+fn atomic_delete_preserves_replacement_owner_and_evaluate_json_has_both_fields() {
+    use crate::stream::{StreamManager, types::EvaluateResponse};
+
+    let mgr = StreamManager::new(None);
+    mgr.create_stream("owner-a".into(), Some("shared-id".into()), StreamConfig::default(), vec![1])
+        .unwrap();
+    // Owner B cannot delete owner A's stream.
+    assert!(matches!(
+        mgr.delete_stream("shared-id", "owner-b"),
+        Err(StreamError::Forbidden(_))
+    ));
+    // Owner A deletes it; owner B creates same ID; stale second delete by owner A must NOT remove B's stream.
+    mgr.delete_stream("shared-id", "owner-a").unwrap();
+    mgr.create_stream("owner-b".into(), Some("shared-id".into()), StreamConfig::default(), vec![2])
+        .unwrap();
+    assert!(matches!(
+        mgr.delete_stream("shared-id", "owner-a"),
+        Err(StreamError::Forbidden(_))
+    ));
+    assert!(mgr.get_stream_handle("shared-id", "owner-b").is_ok());
+
+    // EvaluateResponse::Evaluated serializes both `logprobs` and `probabilities`.
+    let resp = EvaluateResponse::Evaluated {
+        stream_id: "s1".into(),
+        generation: 1,
+        logprobs: vec![-0.2, -1.7],
+        probabilities: vec![0.818, 0.182],
+        winner: 0,
+        mass: 1.0,
+        prefix_tokens: 4,
+    };
+    let val = serde_json::to_value(&resp).unwrap();
+    assert!(val.get("logprobs").and_then(|v| v.as_array()).is_some());
+    assert!(val.get("probabilities").and_then(|v| v.as_array()).is_some());
 }
