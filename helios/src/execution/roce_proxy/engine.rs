@@ -412,7 +412,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             // referencing `region_bytes - 8` continue to validate cleanly.
             self.ctrl_off + self.ctrl_bytes
         };
-        debug_assert!(end <= self.ctrl_off + self.ctrl_bytes);
+        assert!(
+            end <= self.ctrl_off + self.ctrl_bytes,
+            "RoCE credit MR range ({start}..{end}) exceeds control region"
+        );
         (start, end)
     }
 

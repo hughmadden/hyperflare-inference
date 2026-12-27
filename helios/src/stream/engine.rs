@@ -286,6 +286,7 @@ pub struct StreamState {
     pub checkpoint_id: Option<String>,
     next_input_seq: u64,
     next_telemetry_seq: u64,
+    next_lease_id: u64,
     snapshots: HashMap<String, StoredSnapshot>,
     telemetry_tx: broadcast::Sender<TelemetryEvent>,
     /// Tracks decoded tail while checking channel open/close markers.
@@ -334,10 +335,18 @@ impl StreamState {
             checkpoint_id,
             next_input_seq: 1,
             next_telemetry_seq: 1,
+            next_lease_id: 1,
             snapshots: HashMap::new(),
             telemetry_tx,
             marker_tail: String::new(),
         }
+    }
+
+    /// Allocate a monotonically increasing per-stream lease identifier (never reused across overlapping resumes).
+    pub fn allocate_lease_id(&mut self) -> u64 {
+        let id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.checked_add(1).expect("lease id overflow");
+        id
     }
 
     /// Snapshot all five unfed-input counters under the caller's single lock.
@@ -548,11 +557,32 @@ impl StreamState {
 
     /// Transactionally commit previously staged delivered inputs and their rendered tokens
     /// into canonical stream history strictly AFTER worker execution succeeded.
-    pub fn commit_delivered_inputs(&mut self, seqs: &[u64], rendered_input_tokens: &[u32]) {
+    pub fn commit_delivered_inputs(
+        &mut self,
+        seqs: &[u64],
+        rendered_input_tokens: &[u32],
+    ) -> std::result::Result<(), StreamError> {
         if seqs.is_empty() {
-            return;
+            return Ok(());
         }
-        let seq_set: HashSet<u64> = seqs.iter().copied().collect();
+        let mut seq_set: HashSet<u64> = HashSet::with_capacity(seqs.len());
+        for seq in seqs {
+            if !seq_set.insert(*seq) {
+                return Err(StreamError::Conflict(format!(
+                    "duplicate staged input sequence {seq}"
+                )));
+            }
+        }
+        let found_count = self
+            .inbox
+            .iter()
+            .filter(|item| seq_set.contains(&item.seq))
+            .count();
+        if found_count != seq_set.len() {
+            return Err(StreamError::Conflict(
+                "staged input sequence missing or already committed".into(),
+            ));
+        }
         let mut remaining = VecDeque::with_capacity(self.inbox.len());
         let mut delivered = Vec::new();
         while let Some(item) = self.inbox.pop_front() {
@@ -595,6 +625,7 @@ impl StreamState {
         }
         self.committed_tokens.extend_from_slice(rendered_input_tokens);
         self.barge_in_pending = false;
+        Ok(())
     }
 
     /// Drain all queued inputs ready to feed in strict priority order while leaving
@@ -808,8 +839,9 @@ impl StreamState {
             Vec::new()
         };
 
-        // Commit staged inputs FIRST, then accepted model tokens/text in exact chronological order.
-        self.commit_delivered_inputs(staged_seqs, staged_input_tokens);
+        // Commit staged inputs FIRST (failing closed before mutating model state),
+        // then accepted model tokens/text in exact chronological order.
+        self.commit_delivered_inputs(staged_seqs, staged_input_tokens)?;
         let mut final_text = String::new();
         for (token_id, raw_bytes) in &proposed[..accepted] {
             self.committed_tokens.push(*token_id);
@@ -1025,6 +1057,8 @@ struct CheckpointKey {
 pub struct StreamManager {
     streams: RwLock<HashMap<String, Arc<Mutex<StreamState>>>>,
     checkpoints: RwLock<HashMap<CheckpointKey, StoredCheckpoint>>,
+    pending_pin_outcomes:
+        Mutex<HashMap<String, std::result::Result<flare_selene::NamedCheckpointPin, String>>>,
     next_id: AtomicU64,
     next_generation: AtomicU64,
     checkpoint_dir: Option<PathBuf>,
@@ -1132,10 +1166,38 @@ impl StreamManager {
         Self {
             streams: RwLock::new(HashMap::new()),
             checkpoints: RwLock::new(checkpoints),
+            pending_pin_outcomes: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             next_generation: AtomicU64::new(1),
             checkpoint_dir,
         }
+    }
+
+    /// Take a previously buffered named-pin outcome for `pin_id` without draining other callers' results.
+    pub fn take_buffered_pin_outcome(
+        &self,
+        pin_id: &str,
+    ) -> Option<std::result::Result<flare_selene::NamedCheckpointPin, String>> {
+        self.pending_pin_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pin_id)
+    }
+
+    /// Buffer every drained Selene named-pin outcome, then remove and return only `target_pin_id`.
+    pub fn ingest_and_take_pin_outcome(
+        &self,
+        target_pin_id: &str,
+        drained: Vec<flare_selene::NamedPinOutcome>,
+    ) -> Option<std::result::Result<flare_selene::NamedCheckpointPin, String>> {
+        let mut pending = self
+            .pending_pin_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for outcome in drained {
+            pending.insert(outcome.id, outcome.result.map_err(|err| err.to_string()));
+        }
+        pending.remove(target_pin_id)
     }
 
     pub fn checkpoint_dir(&self) -> Option<&Path> {
@@ -1387,7 +1449,18 @@ impl StreamManager {
         req: &CheckpointSaveRequest,
         model_id: &str,
         template_sha256: &str,
-    ) -> std::result::Result<(String, CheckpointRecord, Vec<u32>, String, flare_selene::PrefixKey), StreamError> {
+    ) -> std::result::Result<
+        (
+            String,
+            CheckpointRecord,
+            Vec<u32>,
+            String,
+            u64,
+            String,
+            flare_selene::PrefixKey,
+        ),
+        StreamError,
+    > {
         validate_opaque_id(&req.checkpoint_id, "checkpoint")
             .map_err(StreamError::InvalidArgument)?;
         {
@@ -1405,7 +1478,16 @@ impl StreamManager {
             }
         }
         let handle = self.get_stream_handle(stream_id, owner_id)?;
-        let (prefix_sha256, consumed_tokens, digest, system_prompt_len, committed_tokens, committed_text, created_unix_ms) = {
+        let (
+            prefix_sha256,
+            consumed_tokens,
+            digest,
+            system_prompt_len,
+            committed_tokens,
+            committed_text,
+            stream_generation,
+            created_unix_ms,
+        ) = {
             let st = handle.lock().unwrap_or_else(|e| e.into_inner());
             st.ensure_zero_unfed()?;
             let consumed = (st.immutable_system_prefix.system_tokens.len()
@@ -1418,6 +1500,7 @@ impl StreamManager {
                 st.immutable_system_prefix.system_prompt.len(),
                 st.committed_tokens.clone(),
                 st.committed_text.clone(),
+                st.generation,
                 now_unix_ms(),
             )
         };
@@ -1452,7 +1535,15 @@ impl StreamManager {
             consumed_tokens,
             digest,
         };
-        Ok((pin_id, record, committed_tokens, envelope, key))
+        Ok((
+            pin_id,
+            record,
+            committed_tokens,
+            committed_text,
+            stream_generation,
+            envelope,
+            key,
+        ))
     }
 
     /// Commit checkpoint metadata and telemetry strictly AFTER durable L3 persistence succeeds.
@@ -1460,30 +1551,37 @@ impl StreamManager {
         &self,
         stream_id: &str,
         owner_id: &str,
+        expected_generation: u64,
         pin_id: String,
         record: CheckpointRecord,
         committed_tokens: Vec<u32>,
         committed_text: String,
     ) -> std::result::Result<(), StreamError> {
-        let key = CheckpointKey {
-            owner_id: owner_id.to_owned(),
-            checkpoint_id: record.checkpoint_id.clone(),
-        };
-        self.checkpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                key,
-                StoredCheckpoint {
-                    owner_id: owner_id.to_owned(),
-                    pin_id,
-                    committed_tokens,
-                    committed_text,
-                    record: record.clone(),
-                },
-            );
-        if let Ok(handle) = self.get_stream_handle(stream_id, owner_id) {
+        let handle = self.get_stream_handle(stream_id, owner_id)?;
+        {
             let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation != expected_generation || st.phase == StreamPhase::Closed {
+                return Err(StreamError::Conflict(
+                    "stream generation changed or stream closed before checkpoint commit".into(),
+                ));
+            }
+            let key = CheckpointKey {
+                owner_id: owner_id.to_owned(),
+                checkpoint_id: record.checkpoint_id.clone(),
+            };
+            self.checkpoints
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    key,
+                    StoredCheckpoint {
+                        owner_id: owner_id.to_owned(),
+                        pin_id,
+                        committed_tokens,
+                        committed_text,
+                        record: record.clone(),
+                    },
+                );
             st.checkpoint_id = Some(record.checkpoint_id.clone());
             st.emit_telemetry(TelemetryEventKind::CheckpointSaved {
                 checkpoint_id: record.checkpoint_id,
@@ -1502,14 +1600,8 @@ impl StreamManager {
         model_id: &str,
         template_sha256: &str,
     ) -> std::result::Result<CheckpointRecord, StreamError> {
-        let (pin_id, mut record, committed_tokens, envelope, key) =
+        let (pin_id, mut record, committed_tokens, committed_text, stream_generation, envelope, key) =
             self.build_checkpoint_envelope(stream_id, owner_id, &req, model_id, template_sha256)?;
-        let committed_text = self
-            .get_stream_handle(stream_id, owner_id)?
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .committed_text
-            .clone();
         if let Some(dir) = self.checkpoint_dir.as_deref() {
             let pin = flare_selene::NamedCheckpointPin {
                 version: flare_selene::named_pins::NAMED_PIN_SCHEMA_VERSION,
@@ -1528,6 +1620,7 @@ impl StreamManager {
         self.record_persisted_checkpoint(
             stream_id,
             owner_id,
+            stream_generation,
             pin_id,
             record.clone(),
             committed_tokens,

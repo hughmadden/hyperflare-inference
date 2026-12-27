@@ -721,7 +721,7 @@ fn delivered_inputs_precede_model_output_in_transcript_without_forging_markers()
         EnqueueOutcome::Queued { seq, .. } => seq,
         other => panic!("unexpected enqueue outcome: {other:?}"),
     };
-    st.commit_delivered_inputs(&[seq2], &[202]);
+    st.commit_delivered_inputs(&[seq2], &[202]).unwrap();
     let summary2 = st.summary_with_transcript(true);
     let transcript2 = summary2.transcript.unwrap();
     assert!(transcript2.contains("[tool:call-7]\nGAMMA <ch1>\n"), "{transcript2:?}");
@@ -729,4 +729,52 @@ fn delivered_inputs_precede_model_output_in_transcript_without_forging_markers()
         .accept_speculative_block(&[(302u32, b"ok".to_vec())], false, false, false)
         .unwrap();
     assert_eq!(out2.active_channel, crate::stream::types::Channel(0));
+
+    // H1 guard: missing staged seq must fail closed without appending tokens or text.
+    let before_tokens = st.committed_tokens.clone();
+    let before_text = st.committed_text.clone();
+    assert!(matches!(
+        st.commit_delivered_inputs(&[99999], &[777]),
+        Err(StreamError::Conflict(_))
+    ));
+    assert_eq!(st.committed_tokens, before_tokens);
+    assert_eq!(st.committed_text, before_text);
+}
+
+#[test]
+fn pending_pin_outcomes_are_demuxed_without_discarding_concurrent_callers() {
+    use crate::stream::StreamManager;
+    let mgr = StreamManager::new(None);
+    let make_key = || flare_selene::PrefixKey {
+        consumed_tokens: 1,
+        digest: [0u8; 16],
+    };
+    let make_pin = |id: &str| flare_selene::NamedCheckpointPin {
+        version: flare_selene::named_pins::NAMED_PIN_SCHEMA_VERSION,
+        id: id.into(),
+        key: make_key(),
+        ancestors: Vec::new(),
+        created_unix_ms: 42,
+        metadata_json: None,
+    };
+    let drained = vec![
+        flare_selene::NamedPinOutcome {
+            id: "pin-a".into(),
+            generation: 1,
+            key: make_key(),
+            result: Ok(make_pin("pin-a")),
+        },
+        flare_selene::NamedPinOutcome {
+            id: "pin-b".into(),
+            generation: 2,
+            key: make_key(),
+            result: Ok(make_pin("pin-b")),
+        },
+    ];
+    let got_a = mgr.ingest_and_take_pin_outcome("pin-a", drained);
+    assert_eq!(got_a.unwrap().unwrap().id, "pin-a");
+    assert!(mgr.take_buffered_pin_outcome("pin-a").is_none());
+    let got_b = mgr.take_buffered_pin_outcome("pin-b");
+    assert_eq!(got_b.unwrap().unwrap().id, "pin-b");
+    assert!(mgr.take_buffered_pin_outcome("pin-b").is_none());
 }

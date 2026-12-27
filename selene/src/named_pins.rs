@@ -247,7 +247,7 @@ pub fn write_pin_manifest_checked(
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     let mut file = opts.open(&tmp_path).map_err(|err| {
         pre(Error::caused_by(
             format!("create temp named checkpoint manifest {}", tmp_path.display()),

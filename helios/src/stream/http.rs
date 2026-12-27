@@ -259,7 +259,7 @@ fn verify_owner_images(
 /// RAII exclusive generation lease ensuring `feeding` clears on return, cancellation, or panic.
 struct ResumeLease {
     handle: Arc<Mutex<StreamState>>,
-    generation: u64,
+    lease_id: u64,
     completed: bool,
 }
 
@@ -278,13 +278,14 @@ impl ResumeLease {
             )));
         }
         let generation = st.generation;
-        st.feeding = Some(generation);
+        let lease_id = st.allocate_lease_id();
+        st.feeding = Some(lease_id);
         st.phase = StreamPhase::Running;
         drop(st);
         Ok((
             Self {
                 handle,
-                generation,
+                lease_id,
                 completed: false,
             },
             generation,
@@ -292,7 +293,7 @@ impl ResumeLease {
     }
 
     fn finish(&mut self, st: &mut StreamState) {
-        if st.feeding == Some(self.generation) {
+        if st.feeding == Some(self.lease_id) {
             st.feeding = None;
         }
         self.completed = true;
@@ -301,12 +302,31 @@ impl ResumeLease {
 
 impl Drop for ResumeLease {
     fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
         let mut st = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-        if st.feeding == Some(self.generation) {
+        if st.feeding == Some(self.lease_id) {
             st.feeding = None;
-            if !self.completed && st.phase == StreamPhase::Running {
+            if st.phase == StreamPhase::Running {
                 st.phase = StreamPhase::Idle;
             }
+        }
+    }
+}
+
+/// Releases an uncommitted Selene L3 named pin if `save_checkpoint` times out,
+/// errors, or is cancelled before `record_persisted_checkpoint` commits.
+struct PendingPinCleanupGuard {
+    runtime: crate::server::ServingRuntime,
+    pin_id: String,
+    committed: bool,
+}
+
+impl Drop for PendingPinCleanupGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.runtime.unpin_named_checkpoint(self.pin_id.clone());
         }
     }
 }
@@ -653,7 +673,7 @@ async fn update_sampling(
             let merged = merge_channel_sampling(entry.sampling.as_ref(), &req);
             entry.sampling = Some(merged.clone());
             merged
-        } else {
+        } else if ch == 0 {
             let merged = merge_channel_sampling(None, &req);
             st.config.channels.push(ChannelMarkerConfig {
                 channel: target,
@@ -662,6 +682,11 @@ async fn update_sampling(
                 sampling: Some(merged.clone()),
             });
             merged
+        } else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("unknown channel {ch}; declare channel markers when creating the stream"),
+            );
         }
     } else {
         let mut ch0_updated = None;
@@ -945,7 +970,9 @@ async fn resume_stream(
             st.allow_channels = Some(allowed.into_iter().collect());
         }
         let outcome = if prefill_only {
-            st.commit_delivered_inputs(&staged_seqs, &staged_input_tokens);
+            if let Err(err) = st.commit_delivered_inputs(&staged_seqs, &staged_input_tokens) {
+                return stream_error_response(err);
+            }
             Ok(crate::stream::SpeculativeAcceptOutcome {
                 action: crate::stream::SpeculativeCommitAction::CheckpointPark,
                 accepted_tokens: 0,
@@ -1406,33 +1433,37 @@ async fn save_checkpoint(
     let model_id = state.runtime.config().model_id.clone();
     let template_sha = real_template_sha256(&state);
 
-    // Build and validate envelope before touching Selene or mutating stream state.
-    let (pin_id, mut record, committed_tokens, envelope, key) = match state
-        .streams
-        .build_checkpoint_envelope(&id, &owner_id, &req, &model_id, &template_sha)
-    {
-        Ok(tuple) => tuple,
-        Err(err) => return stream_error_response(err),
-    };
-    let committed_text = match state.streams.get_stream_handle(&id, &owner_id) {
-        Ok(handle) => handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .committed_text
-            .clone(),
-        Err(err) => return stream_error_response(err),
-    };
+    // Build and validate envelope in a single lock acquisition before touching Selene.
+    let (pin_id, mut record, committed_tokens, committed_text, stream_generation, envelope, key) =
+        match state
+            .streams
+            .build_checkpoint_envelope(&id, &owner_id, &req, &model_id, &template_sha)
+        {
+            Ok(tuple) => tuple,
+            Err(err) => return stream_error_response(err),
+        };
 
     // Route strictly through Selene L3 DiskStore on the runtime worker; fail closed (503) if disabled.
+    let mut pin_guard: PendingPinCleanupGuard;
     match state
         .runtime
         .pin_named_checkpoint(pin_id.clone(), key, Some(envelope))
     {
         Ok(flare_selene::NamedPinStatus::Pinned(pin)) => {
+            pin_guard = PendingPinCleanupGuard {
+                runtime: state.runtime.clone(),
+                pin_id: pin_id.clone(),
+                committed: false,
+            };
             record.created_unix_ms = pin.created_unix_ms;
             record.persisted_on_disk = true;
         }
         Ok(flare_selene::NamedPinStatus::Pending) => {
+            pin_guard = PendingPinCleanupGuard {
+                runtime: state.runtime.clone(),
+                pin_id: pin_id.clone(),
+                committed: false,
+            };
             let deadline = tokio::time::Instant::now() + NAMED_PIN_POLL_TIMEOUT;
             loop {
                 if tokio::time::Instant::now() >= deadline {
@@ -1441,26 +1472,32 @@ async fn save_checkpoint(
                         "timed out waiting for Selene L3 checkpoint durability",
                     );
                 }
-                match state.runtime.drain_named_pin_outcomes() {
-                    Ok(outcomes) => {
-                        if let Some(found) = outcomes.into_iter().find(|o| o.id == pin_id) {
-                            match found.result {
-                                Ok(pin) => {
-                                    record.created_unix_ms = pin.created_unix_ms;
-                                    record.persisted_on_disk = true;
-                                    break;
-                                }
-                                Err(err) => {
-                                    return error_response(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        err.to_string(),
-                                    );
-                                }
-                            }
+                let matched = if let Some(buffered) = state.streams.take_buffered_pin_outcome(&pin_id)
+                {
+                    Some(buffered)
+                } else {
+                    match state.runtime.drain_named_pin_outcomes() {
+                        Ok(outcomes) => state
+                            .streams
+                            .ingest_and_take_pin_outcome(&pin_id, outcomes),
+                        Err(err) => {
+                            return error_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                err.to_string(),
+                            );
                         }
                     }
-                    Err(err) => {
-                        return error_response(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+                };
+                if let Some(outcome) = matched {
+                    match outcome {
+                        Ok(pin) => {
+                            record.created_unix_ms = pin.created_unix_ms;
+                            record.persisted_on_disk = true;
+                            break;
+                        }
+                        Err(err) => {
+                            return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1477,6 +1514,7 @@ async fn save_checkpoint(
     if let Err(err) = state.streams.record_persisted_checkpoint(
         &id,
         &owner_id,
+        stream_generation,
         pin_id,
         record.clone(),
         committed_tokens,
@@ -1484,6 +1522,7 @@ async fn save_checkpoint(
     ) {
         return stream_error_response(err);
     }
+    pin_guard.committed = true;
     (StatusCode::CREATED, Json(record)).into_response()
 }
 
@@ -1610,3 +1649,43 @@ fn build_stream_prompt(
 // Keep unused constant referenced in case future body validation uses it.
 #[allow(dead_code)]
 const _: usize = MAX_STREAM_BODY_BYTES;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_resume_lease_drop_never_clears_successor_lease() {
+        let state = Arc::new(Mutex::new(StreamState::new(
+            "s-race".into(),
+            "owner-a".into(),
+            1,
+            StreamConfig::default(),
+            vec![1, 2],
+        )));
+        let (mut lease1, gen1) = ResumeLease::acquire(state.clone()).unwrap();
+        assert_eq!(gen1, 1);
+        {
+            let mut st = state.lock().unwrap();
+            lease1.finish(&mut st);
+        }
+        // Successor acquires BEFORE lease1 is dropped.
+        let (lease2, gen2) = ResumeLease::acquire(state.clone()).unwrap();
+        assert_eq!(gen2, 1);
+        assert_ne!(lease1.lease_id, lease2.lease_id);
+        drop(lease1);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.feeding, Some(lease2.lease_id));
+            assert_eq!(st.phase, StreamPhase::Running);
+        }
+        assert!(matches!(
+            ResumeLease::acquire(state.clone()),
+            Err(StreamError::Conflict(_))
+        ));
+        drop(lease2);
+        let st = state.lock().unwrap();
+        assert_eq!(st.feeding, None);
+        assert_eq!(st.phase, StreamPhase::Idle);
+    }
+}
