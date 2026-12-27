@@ -1128,10 +1128,14 @@ class HostRendezvous(_RendezvousBase):
         else:
             reject(f"unknown rank channel {hello.get('channel')!r}")
 
-    def prepare(self, snapshot, config, prepare, *, checkpoint, progress=None, core_storage=None):
+    def prepare(self, snapshot, config, prepare, *, checkpoint, progress=None, core_storage=None,
+                rank_assignments=None):
         """Prepare every rank before returning the root-owned group; any failure ends every rank.
 
         With `core_storage`, every rank prepares into its own core storage for export.
+        Optional `rank_assignments` supplies per-rank ``(config, prepare)`` pairs as either
+        a mapping keyed by rank or a callable ``rank -> (config, prepare)``, enabling
+        heterogeneous coordinator/compute-peer preparation without altering symmetric TP.
         """
         import torch.distributed as dist
 
@@ -1198,15 +1202,35 @@ class HostRendezvous(_RendezvousBase):
                 from .core_snapshot import _OPTIONS
 
                 active_options = _OPTIONS.get()
-                assignment = {"store": (self.address[0], self.store.port), "config": config, "prepare": prepare,
-                              "exporting": core_storage is not None, "export_options": active_options}
-                for control in controls:
+
+                def _assignment_for(rank):
+                    if rank_assignments is None:
+                        return config, prepare
+                    if callable(rank_assignments):
+                        pair = rank_assignments(rank)
+                    else:
+                        if rank not in rank_assignments:
+                            raise KeyError(f"missing rank assignment for rank {rank}")
+                        pair = rank_assignments[rank]
+                    if not isinstance(pair, tuple) or len(pair) != 2:
+                        raise ValueError(
+                            f"rank assignment for rank {rank} must be a (config, prepare) 2-tuple"
+                        )
+                    return pair
+
+                root_config, root_prepare = _assignment_for(0)
+                for rank, control in enumerate(controls, 1):
+                    peer_config, peer_prepare = _assignment_for(rank)
+                    assignment = {"store": (self.address[0], self.store.port),
+                                  "config": peer_config, "prepare": peer_prepare,
+                                  "exporting": core_storage is not None,
+                                  "export_options": active_options}
                     send_assignment(control, assignment)
                 dist.init_process_group("gloo", store=self.store, rank=0, world_size=self.world,
                                         timeout=_PREPARATION_TIMEOUT)
-            model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
-                            **({} if core_storage is None else {"core_storage": core_storage}))
-            if getattr(config, "retain_graphs", False):
+            model = root_prepare(snapshot, root_config, rank=0, group=dist.group.WORLD, progress=progress,
+                                 **({} if core_storage is None else {"core_storage": core_storage}))
+            if getattr(root_config, "retain_graphs", False):
                 model.export_manifest()
             else:
                 model.manifest()

@@ -18,7 +18,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
 
-from ._tuning import RoceQuery, TUNING
+from ._tuning import RoceConfig, RoceQuery, TUNING
 
 
 def _scatter_gather_operations() -> tuple[str, ...]:
@@ -45,7 +45,7 @@ def _dtypes(query: RoceQuery) -> tuple[torch.dtype, ...]:
 
 
 @program_cache(scope="preparation")
-def compile_roce(payload, ordinal: int):
+def compile_roce(payload, ordinal: int, config: dict | None = None):
     """Resolve exactly the all-reduce/all-gather launchers in a declaration."""
     from . import (
         _allgather_cute,
@@ -60,10 +60,11 @@ def compile_roce(payload, ordinal: int):
 
     query = RoceQuery(**dict(payload))
     setup = query.setup
+    threads = int(setup["threads"]) if config is None else int(config["threads"])
     common = (
         query.world_size,
         query.rank,
-        int(setup["threads"]),
+        threads,
         int(setup["slots"]),
         int(setup["flag_stride"]),
         int(setup["hca_count"]),
@@ -88,7 +89,7 @@ def compile_roce(payload, ordinal: int):
                     _DTYPE_NAMES[dtype],
                     query.world_size,
                     query.rank,
-                    int(setup["threads"]),
+                    threads,
                     int(setup["flag_stride"]),
                     int(setup["hca_count"]),
                     max_chunks,
@@ -100,7 +101,7 @@ def compile_roce(payload, ordinal: int):
                         _DTYPE_NAMES[dtype],
                         query.world_size,
                         query.rank,
-                        int(setup["threads"]),
+                        threads,
                         int(setup["flag_stride"]),
                         int(setup["hca_count"]),
                         max_chunks,
@@ -116,7 +117,7 @@ def compile_roce(payload, ordinal: int):
                                 _DTYPE_NAMES[dtype],
                                 query.world_size,
                                 query.rank,
-                                int(setup["threads"]),
+                                threads,
                                 int(setup["flag_stride"]),
                                 int(setup["hca_count"]),
                                 max_chunks,
@@ -128,7 +129,7 @@ def compile_roce(payload, ordinal: int):
             programs["varlen"] = _varlen_cute.get_launcher(
                 query.world_size,
                 query.rank,
-                int(setup["threads"]),
+                threads,
                 int(setup["flag_stride"]),
                 int(setup["hca_count"]),
                 varlen_chunks,
@@ -153,6 +154,7 @@ class _PreparedRoce:
     ring_sg_launchers: dict[tuple[str, torch.dtype], object] = field(
         default_factory=dict
     )
+    selected_config: RoceConfig | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -309,18 +311,25 @@ def plan(
     payload = TUNING.encode_query(query)
 
     def jobs(config, device):
-        return (
-            CompileJob.create(
-                "ignition.components.roce._preparation:compile_roce",
-                payload,
-                CompileJob.DEVICE_ORDINAL,
-            ),
-        )
+        job_args = [
+            "ignition.components.roce._preparation:compile_roce",
+            payload,
+            CompileJob.DEVICE_ORDINAL,
+        ]
+        if isinstance(config, RoceConfig):
+            job_args.append(TUNING.encode_config(config))
+        return (CompileJob.create(*job_args),)
 
     def materialize(selection, device):
         from ignition.preparation.persistent import active_core_storage
 
-        programs = compile_roce(payload, device.ordinal)
+        selected_cfg = selection.config if selection is not None else None
+        if isinstance(selected_cfg, RoceConfig):
+            programs = compile_roce(
+                payload, device.ordinal, TUNING.encode_config(selected_cfg)
+            )
+        else:
+            programs = compile_roce(payload, device.ordinal)
         load_programs(programs)
         gather = programs["gather"]
         storage = active_core_storage()
@@ -358,6 +367,7 @@ def plan(
                 if isinstance(key, tuple)
                 and key[0] in _ring_scatter_gather_operations(include_rsag=True)
             },
+            selected_config=selected_cfg if isinstance(selected_cfg, RoceConfig) else None,
         )
 
     return Plan(

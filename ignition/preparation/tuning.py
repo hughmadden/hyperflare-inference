@@ -23,6 +23,11 @@ from b12x.preparation import (
 from b12x.preparation.types import check_cuda_work, cuda_work_quarantined, quarantine_cuda_work
 
 from .scratch import ScratchArena
+from .tuning_cohorts import (
+    build_tuning_cohorts,
+    cohort_for_rank,
+    partition_cross_cohort_requests,
+)
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
 from .host_memory import candidate_scratch_limit, cpu_workers, release_unused, tuning_limits
 
@@ -417,7 +422,7 @@ class RecordedPreparationSession(PreparationSession):
         _cleanup_failures("benchmark state restoration failed", failures)
         self._benchmark_restorers.clear()
 
-    def _reserve_scratch(self, requests):
+    def _reserve_scratch(self, requests, *, cohort_group=None, cohort_single=False):
         if self._scratch_arena is None:
             return {}
         arena = self._scratch_arena
@@ -459,10 +464,11 @@ class RecordedPreparationSession(PreparationSession):
                 headroom_bytes=self.headroom_bytes, pending_persistent_bytes=envelope.pending_persistent_nbytes)
             if self._replica_coordinator is not None:
                 limit = min(self._replica_coordinator.gather(limit))
-            elif self._coordinator is not None:
+            elif self._coordinator is not None and not cohort_single:
                 from .rank_group import minimum_across_ranks
 
-                limit = minimum_across_ranks(limit, self._coordinator.group)
+                target_group = self._coordinator.group if cohort_group is None else cohort_group
+                limit = minimum_across_ranks(limit, target_group)
             self.configure_scratch_limit(limit)
             if required > limit:
                 envelopes.clear()
@@ -501,6 +507,9 @@ class RecordedPreparationSession(PreparationSession):
             partial_shards = False
             shard_rank = None
             shard_ranks = None
+            active_cohort = None
+            heterogeneous_cohorts = False
+            cohort_group = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
@@ -536,21 +545,60 @@ class RecordedPreparationSession(PreparationSession):
             elif self.autotune and self._coordinator is not None:
                 import torch.distributed as dist
 
-                # Candidate shards must cover the same local races on every rank.
-                self._sharded = self._coordinator.same_on_every_rank(
-                    (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
-                # Seed every host with rank zero's cached selections before tuning,
-                # whether the catalog is fully sharded or partially sharded, so
-                # independent host caches cannot diverge on warm retries.
-                if self._coordinator.spans_hosts:
-                    self._coordinator.share_selections(self.selection_cache())
-                if self._sharded:
-                    shard_rank = dist.get_rank()
-                    shard_ranks = self._coordinator.ranks
-                    self.configure_tuning_shard(shard_rank, shard_ranks)
-                else:
-                    partial_shards = True
-            scratch_arena = self._reserve_scratch(requests)
+                local_rank = dist.get_rank()
+                cohort_capable = (
+                    len(self._coordinator.ranks) > 1
+                    and hasattr(self._coordinator, "gather_tuning_metadata")
+                    and hasattr(self._coordinator, "ensure_subgroup")
+                )
+                if cohort_capable:
+                    reports = self._coordinator.gather_tuning_metadata(
+                        lambda: (local_rank, getattr(self.device, "identity", None), bool(self._integrated))
+                    )
+                    cohorts = build_tuning_cohorts(reports)
+                    if len(cohorts) > 1:
+                        heterogeneous_cohorts = True
+                        active_cohort = cohort_for_rank(cohorts, local_rank)
+                        cohort_group = self._coordinator.ensure_subgroup(active_cohort.ranks)
+                        if len(active_cohort.ranks) > 1:
+                            self._sharded = self._coordinator.cohort_same_on_every_rank(
+                                active_cohort.ranks,
+                                (torch.cuda.get_device_properties(self.device.ordinal).name,
+                                 _local_tuning_catalog(requests)),
+                            )
+                            if self._coordinator.spans_hosts:
+                                self._coordinator.cohort_share_selections(
+                                    active_cohort.ranks, self.selection_cache()
+                                )
+                            if self._sharded:
+                                shard_rank = active_cohort.ranks.index(local_rank)
+                                shard_ranks = active_cohort.ranks
+                                self.configure_tuning_shard(shard_rank, shard_ranks)
+                        else:
+                            self._sharded = False
+                if not heterogeneous_cohorts:
+                    # Candidate shards must cover the same local races on every rank.
+                    self._sharded = self._coordinator.same_on_every_rank(
+                        (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                    # Seed every host with rank zero's cached selections before tuning,
+                    # whether the catalog is fully sharded or partially sharded, so
+                    # independent host caches cannot diverge on warm retries.
+                    if self._coordinator.spans_hosts:
+                        self._coordinator.share_selections(self.selection_cache())
+                    if self._sharded:
+                        shard_rank = local_rank
+                        shard_ranks = self._coordinator.ranks
+                        self.configure_tuning_shard(shard_rank, shard_ranks)
+                    else:
+                        partial_shards = True
+            if heterogeneous_cohorts and active_cohort is not None:
+                scratch_arena = self._reserve_scratch(
+                    requests,
+                    cohort_group=cohort_group,
+                    cohort_single=len(active_cohort.ranks) == 1,
+                )
+            else:
+                scratch_arena = self._reserve_scratch(requests)
             if partial_shards:
                 device = self.device
                 partial_shards = self._coordinator.same_on_every_rank((
@@ -575,9 +623,44 @@ class RecordedPreparationSession(PreparationSession):
                 bounded = max(1, bounded)
             if bounded < self.compile_workers:
                 self.configure_compile_workers(bounded)
-            jobs = self._jobs(requests)
+            if heterogeneous_cohorts and active_cohort is not None:
+                local_reqs, cross_reqs = partition_cross_cohort_requests(
+                    requests, active_cohort.ranks
+                )
+                local_jobs = self._jobs(local_reqs) if local_reqs else ()
+                job_plan = [(job, "cohort_local") for job in local_jobs]
+                if cross_reqs:
+                    # All cohorts execute cross-cohort collectives in one matched batch.
+                    job_plan.append((cross_reqs, "cross_cohort"))
+            else:
+                job_plan = [(job, "ordinary") for job in self._jobs(requests)]
             with self._tuning_clocks():
-                for index, job in enumerate(jobs, 1):
+                for index, (job, phase_kind) in enumerate(job_plan, 1):
+                    if phase_kind == "cohort_local":
+                        if len(active_cohort.ranks) > 1:
+                            orig_group, orig_ranks = self._coordinator.group, self._coordinator.ranks
+                            self._coordinator.group, self._coordinator.ranks = cohort_group, active_cohort.ranks
+                            try:
+                                result = self._prepare_job(job, progress=progress, autotune=self.autotune)
+                            finally:
+                                self._coordinator.group, self._coordinator.ranks = orig_group, orig_ranks
+                        else:
+                            result = super().prepare(job, progress=progress, autotune=self.autotune)
+                        if result is not None:
+                            results.append(result)
+                        continue
+                    if phase_kind == "cross_cohort":
+                        if shard_ranks is not None:
+                            self.configure_tuning_shard(0, (0,))
+                        try:
+                            result = self._coordinator.prepare(self, job, progress=progress, autotune=self.autotune)
+                            if result is not None:
+                                results.append(result)
+                        finally:
+                            if shard_ranks is not None and not cuda_work_quarantined():
+                                self.configure_tuning_shard(shard_rank, shard_ranks)
+                        self._check_tuning_cancelled()
+                        continue
                     batches = self._mixed_tuning_batches(job) if partial_shards else ((job, "ordinary"),)
                     for batch, coordination in batches:
                         # A completed b12x job stops its live display.
@@ -585,8 +668,8 @@ class RecordedPreparationSession(PreparationSession):
                             update = progress
                             if show_progress:
                                 title = "b12x / kernel autotuning"
-                                if len(jobs) > 1:
-                                    title += f" · job {index}/{len(jobs)}"
+                                if len(job_plan) > 1:
+                                    title += f" · job {index}/{len(job_plan)}"
                                 if len(batches) > 1:
                                     title += f" · {coordination}"
                                 display = display_stack.enter_context(PreparationDisplay(
@@ -605,16 +688,35 @@ class RecordedPreparationSession(PreparationSession):
                         self._check_tuning_cancelled()
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)):
-                configs, changed = self._coordinator.reconcile_selections(requests)
+                if heterogeneous_cohorts and active_cohort is not None:
+                    local_reqs, _ = partition_cross_cohort_requests(requests, active_cohort.ranks)
+                    configs, changed = (
+                        self._coordinator.cohort_reconcile_selections(active_cohort.ranks, local_reqs)
+                        if len(active_cohort.ranks) > 1 and local_reqs
+                        else ({}, False)
+                    )
+                    reconcile_jobs = self._jobs(local_reqs) if changed else ()
+                    reconcile_group = cohort_group
+                    reconcile_ranks = active_cohort.ranks
+                else:
+                    configs, changed = self._coordinator.reconcile_selections(requests)
+                    reconcile_jobs = self._jobs(requests) if changed else ()
+                    reconcile_group = self._coordinator.group
+                    reconcile_ranks = self._coordinator.ranks
                 if changed:
                     if shard_ranks is not None:
                         self.configure_tuning_shard(0, (0,))
                     try:
-                        for job in self._jobs(requests):
+                        for job in reconcile_jobs:
                             plans = {plan for request in job for plan in iter_plans(request)}
-                            results.append(self._coordinator.prepare(self, job, progress=progress,
-                                autotune=self.autotune,
-                                selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                            orig_group, orig_ranks = self._coordinator.group, self._coordinator.ranks
+                            self._coordinator.group, self._coordinator.ranks = reconcile_group, reconcile_ranks
+                            try:
+                                results.append(self._coordinator.prepare(self, job, progress=progress,
+                                    autotune=self.autotune,
+                                    selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                            finally:
+                                self._coordinator.group, self._coordinator.ranks = orig_group, orig_ranks
                             self._check_tuning_cancelled(reconciling=True)
                     except BaseException as error:
                         primary = error
@@ -636,9 +738,15 @@ class RecordedPreparationSession(PreparationSession):
                     "config": request.plan.contract.config_payload(selection.config).to_dict(),
                     "coverage": FrozenMapping(coverage.get(request.name, {})).to_dict()})
             if (self._coordinator is not None
-                    and (self.tuning_replica is None or self.tuning_replica.index == 0)
-                    and (self._sharded or self._coordinator.spans_hosts)):
-                self._coordinator.agree_selections(selections)
+                    and (self.tuning_replica is None or self.tuning_replica.index == 0)):
+                if heterogeneous_cohorts and active_cohort is not None:
+                    if len(active_cohort.ranks) > 1 and self._sharded:
+                        local_reqs, _ = partition_cross_cohort_requests(requests, active_cohort.ranks)
+                        local_names = {r.name for r in local_reqs}
+                        cohort_selections = [s for s in selections if s["name"] in local_names]
+                        self._coordinator.cohort_agree_selections(active_cohort.ranks, cohort_selections)
+                elif self._sharded or self._coordinator.spans_hosts:
+                    self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"
             from .persistent import active_core_storage
 
@@ -654,9 +762,13 @@ class RecordedPreparationSession(PreparationSession):
                         plan.memory_requirements().scratch_nbytes)
                     required = max(selected.scratch_nbytes, parallel)
                     self._scratch_arena.trim(required, reallocate=storage is not None)
-                    if self._coordinator is None:
+                    if self._coordinator is None or (heterogeneous_cohorts and len(active_cohort.ranks) == 1):
                         self._scratch_arena.freeze()
-                    self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
+                    finalize_group = (
+                        None if self._coordinator is None
+                        else (cohort_group if heterogeneous_cohorts else self._coordinator.group)
+                    )
+                    self._scratch_arena.finalize(group=finalize_group)
                     self._scratch_arena.freeze()
                     scratch_arena.update(selected_scratch_bytes=required,
                                          parallel_selected_scratch_bytes=parallel,

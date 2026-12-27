@@ -388,6 +388,79 @@ class CollectivePreparation:
             raise ValueError("collective subgroup must be a new nonempty subset of the control ranks")
         self.control_groups[ranks] = group
 
+    def ensure_subgroup(self, ranks):
+        """Return a Gloo subgroup covering ``ranks`` (``None`` for a single-rank cohort)."""
+        ranks = tuple(ranks)
+        if len(ranks) == 1:
+            if ranks[0] not in self.ranks:
+                raise ValueError(f"cohort rank {ranks[0]} is absent from control ranks {self.ranks}")
+            return None
+        if ranks == self.ranks:
+            return self.group
+        existing = self.control_groups.get(ranks)
+        if existing is not None:
+            return existing
+        if any(rank not in self.ranks for rank in ranks):
+            raise ValueError(f"cohort ranks {ranks} are not a subset of control ranks {self.ranks}")
+        group = dist.new_group(ranks=list(ranks), backend="gloo", timeout=self.timeout)
+        self.register_group(ranks, group)
+        return group
+
+    def cohort_same_on_every_rank(self, ranks, value):
+        ranks = tuple(ranks)
+        if len(ranks) <= 1:
+            return True
+        if ranks == self.ranks:
+            return self.same_on_every_rank(value)
+        group = self.ensure_subgroup(ranks)
+        reference = [value if dist.get_rank() == ranks[0] else None]
+        dist.broadcast_object_list(reference, src=ranks[0], group=group)
+        matching = torch.tensor(int(value == reference[0]), dtype=torch.int32, device="cpu")
+        dist.all_reduce(matching, op=dist.ReduceOp.MIN, group=group)
+        return bool(matching.item())
+
+    def cohort_share_selections(self, ranks, cache):
+        ranks = tuple(ranks)
+        if len(ranks) <= 1:
+            return
+        if ranks == self.ranks:
+            self.share_selections(cache)
+            return
+        group = self.ensure_subgroup(ranks)
+        records = [cache.records if dist.get_rank() == ranks[0] else None]
+        dist.broadcast_object_list(records, src=ranks[0], group=group)
+        if dist.get_rank() != ranks[0]:
+            cache.set_agreed_records(records[0])
+
+    def cohort_reconcile_selections(self, ranks, requests):
+        ranks = tuple(ranks)
+        if len(ranks) <= 1:
+            return {}, False
+        if ranks == self.ranks:
+            return self.reconcile_selections(requests)
+        group = self.ensure_subgroup(ranks)
+        orig_group, orig_ranks = self.group, self.ranks
+        self.group, self.ranks = group, ranks
+        try:
+            return self.reconcile_selections(requests)
+        finally:
+            self.group, self.ranks = orig_group, orig_ranks
+
+    def cohort_agree_selections(self, ranks, selections):
+        ranks = tuple(ranks)
+        if len(ranks) <= 1:
+            return
+        if ranks == self.ranks:
+            self.agree_selections(selections)
+            return
+        group = self.ensure_subgroup(ranks)
+        orig_group, orig_ranks = self.group, self.ranks
+        self.group, self.ranks = group, ranks
+        try:
+            self.agree_selections(selections)
+        finally:
+            self.group, self.ranks = orig_group, orig_ranks
+
     def _global_rank(self):
         try:
             return dist.get_rank()
