@@ -457,6 +457,35 @@ pub trait HostStore {
     ) -> Option<HostHit> {
         self.lookup_row(history, key)
     }
+    /// Persist a durable named pin covering `key` and its full ancestor chain.
+    /// When `key` is actively writing outbound, queues the manifest strictly
+    /// after `TransportEvent::Stored` succeeds and returns [`crate::NamedPinStatus::Pending`].
+    fn pin_named_checkpoint(
+        &mut self,
+        _id: &str,
+        _key: PrefixKey,
+        _metadata_json: Option<String>,
+    ) -> Result<crate::NamedPinStatus> {
+        Err(crate::geometry::invalid(
+            "named checkpoint pins require a disk prefix store",
+        ))
+    }
+    /// Remove a durable named pin and release all pins it held on disk.
+    fn unpin_named_checkpoint(&mut self, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Return all currently active durable named checkpoint pins.
+    fn list_named_checkpoints(&self) -> Vec<crate::NamedCheckpointPin> {
+        Vec::new()
+    }
+    /// Look up one active durable named checkpoint pin by opaque caller identifier.
+    fn get_named_checkpoint(&self, _id: &str) -> Option<crate::NamedCheckpointPin> {
+        None
+    }
+    /// Return the underlying `--prefix-cache-disk` directory when backed by local disk.
+    fn named_checkpoint_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Internal cooperation between local tiers and the pool.

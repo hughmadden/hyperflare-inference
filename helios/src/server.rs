@@ -34,7 +34,7 @@ mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod responses;
-mod runtime;
+pub(crate) mod runtime;
 mod stops;
 mod audio;
 mod tokenize;
@@ -299,7 +299,7 @@ impl ServingRuntime {
         }
     }
 
-    fn config(&self) -> &ModelConfig {
+    pub(crate) fn config(&self) -> &ModelConfig {
         match self {
             Self::Text { model, .. } => model.config(),
             Self::Diffusion(diffusion) => diffusion.config(),
@@ -479,9 +479,9 @@ const GENERATED_SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 pub(crate) struct HttpState {
     first_response: Arc<latency::FirstResponseSamples>,
     log_to_stderr: bool,
-    runtime: ServingRuntime,
+    pub(crate) runtime: ServingRuntime,
     capabilities: Arc<crate::model::CoreCapabilities>,
-    frontend: Arc<Frontend>,
+    pub(crate) frontend: Arc<Frontend>,
     images: Option<Arc<ImageProcessor>>,
     frontend_slots: Arc<Semaphore>,
     ingress_slots: Arc<Semaphore>,
@@ -498,7 +498,7 @@ pub(crate) struct HttpState {
     allowed_origins: Vec<String>,
     admin_api_key: Option<String>,
     allow_unauthenticated_admin: bool,
-    owner_header: Option<axum::http::header::HeaderName>,
+    pub(crate) owner_header: Option<axum::http::header::HeaderName>,
     enable_grpc_continuations: bool,
     videos: Option<Arc<videos::VideoStore>>,
     voice_store: Option<Arc<audio::VoiceStore>>,
@@ -532,6 +532,8 @@ pub(crate) struct HttpState {
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
     chat_prefixes: Mutex<http::ChatPrefixCache>,
     traces: Arc<traces::TraceStore>,
+    /// Generic continuous streaming sessions and opaque durable named checkpoints.
+    pub(crate) streams: Arc<crate::stream::StreamManager>,
     /// Signed QoS v1 ingress gate, VIP seat reservation, and upload concurrency limiter.
     qos: Option<managed::ManagedQos>,
 }
@@ -778,7 +780,7 @@ impl HttpState {
         }
     }
 
-    fn text_runtime(
+    pub(crate) fn text_runtime(
         &self,
     ) -> std::result::Result<(&Arc<ModelRuntime>, &Arc<crate::grammar::GrammarCompiler>), Error> {
         if !self.capabilities.produces(crate::model::Modality::Text) {
@@ -1455,6 +1457,11 @@ impl Server {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
             traces: Arc::new(traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::new(
+                runtime
+                    .input_store()
+                    .and_then(|s| s.directory().map(std::path::Path::to_path_buf)),
+            )),
             qos: managed_qos,
         });
         Self::spawn_http_server(
@@ -1996,6 +2003,7 @@ pub(in crate::server) fn router_with_admin_control(
         )
         .route("/v1/systemone", post(protocol::decisions::generate))
         .route("/v1/decisions", post(protocol::decisions::generate))
+        .merge(crate::stream::http::router(state.clone()))
         .with_state(state.clone());
     if state.enable_grpc_continuations {
         authed = authed
@@ -3327,6 +3335,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
         traces: Arc::new(traces::TraceStore::default()),
+        streams: Arc::new(crate::stream::StreamManager::default()),
         aliases,
         overlays: overlays::OverlayManager::empty(),
         observatory: observatory::ObservatoryState::empty(),

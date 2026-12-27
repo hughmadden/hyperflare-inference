@@ -358,9 +358,11 @@ impl<L> Index<L> {
     }
 
     /// Whether a row is redundant in this tier; disk counts only committed children.
+    /// Pinned nodes are never redundant and must retain their rows.
     pub fn row_redundant(&self, key: &PrefixKey, ready_only: bool) -> bool {
         self.node(key).is_some_and(|node| {
-            node.parent.is_some()
+            !node.pinned()
+                && node.parent.is_some()
                 && if ready_only {
                     node.ready_children == 1
                 } else {
@@ -1289,6 +1291,35 @@ mod tests {
         index.drop_row(&parent);
         assert_eq!(index.remove(&child, |_| false).unwrap().len(), 2);
         assert_eq!(index[&root].ready_children, 0);
+    }
+
+    #[test]
+    fn pinned_row_is_never_redundant_or_compacted() {
+        let mut index = Index::new(64);
+        let full = history(192);
+        insert(&mut index, &full, 64, None);
+        insert(&mut index, &full, 128, Some(64));
+        insert(&mut index, &full, 192, Some(128));
+        let parent = full.key_at(128).unwrap();
+        let child = full.key_at(192).unwrap();
+        assert!(index.row_redundant(&parent, true));
+        assert!(index.row_redundant(&parent, false));
+
+        index.pin(&parent).unwrap();
+        assert!(!index.row_redundant(&parent, true));
+        assert!(!index.row_redundant(&parent, false));
+        // Even with eviction eligible on every other predicate, a pinned parent cannot be compacted.
+        assert_eq!(
+            index.candidate(true, |n| n.key == parent),
+            None
+        );
+        assert!(index.evict(true, |n| n.key == parent, |_| false).is_none());
+        assert!(index[&parent].row);
+        assert_eq!(index[&child].children(), 0);
+
+        index.unpin(&parent).unwrap();
+        assert!(index.row_redundant(&parent, true));
+        assert!(index.row_redundant(&parent, false));
     }
 
     #[test]

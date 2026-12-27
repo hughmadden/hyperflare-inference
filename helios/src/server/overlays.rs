@@ -8242,6 +8242,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 
@@ -9224,6 +9225,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 
@@ -9652,6 +9654,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 
@@ -10393,6 +10396,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
         (state, runtime, rank0_store, upload_log, hold_frame, engram_handle)
@@ -12441,6 +12445,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
             })
         };
@@ -12614,6 +12619,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
                 traces: Arc::clone(&base_state.traces),
+                streams: Arc::new(crate::stream::StreamManager::default()),
                 qos: None,
             })
         };
@@ -13071,6 +13077,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
         let app = super::super::router(state.clone(), &[], 1024 * 1024)
@@ -13229,6 +13236,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::clone(&base_state.traces),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 
@@ -13420,6 +13428,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::clone(&base_state.traces),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 
@@ -14031,6 +14040,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
         *accepting_cell.lock().unwrap() = Some(Arc::clone(&state));
@@ -14506,6 +14516,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 

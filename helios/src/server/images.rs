@@ -2491,6 +2491,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -4308,6 +4309,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -4872,6 +4874,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -5581,6 +5584,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -6040,6 +6044,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -6392,6 +6397,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -6593,6 +6599,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -7013,6 +7020,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -7279,6 +7287,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -7549,6 +7558,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -7932,6 +7942,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -8188,6 +8199,7 @@ pub(crate) mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(crate::server::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: crate::server::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,

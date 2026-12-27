@@ -110,6 +110,42 @@ impl HostStore for Tiers {
         }
     }
 
+    fn pin_named_checkpoint(
+        &mut self,
+        id: &str,
+        key: PrefixKey,
+        metadata_json: Option<String>,
+    ) -> crate::Result<crate::NamedPinStatus> {
+        match &mut self.0 {
+            Some(tiers) => tiers.pin_named_checkpoint(id, key, metadata_json),
+            None => Err(crate::geometry::invalid(
+                "named checkpoint pins require a disk prefix store",
+            )),
+        }
+    }
+
+    fn unpin_named_checkpoint(&mut self, id: &str) -> crate::Result<bool> {
+        match &mut self.0 {
+            Some(tiers) => tiers.unpin_named_checkpoint(id),
+            None => Ok(false),
+        }
+    }
+
+    fn list_named_checkpoints(&self) -> Vec<crate::NamedCheckpointPin> {
+        self.0
+            .as_ref()
+            .map(|tiers| tiers.list_named_checkpoints())
+            .unwrap_or_default()
+    }
+
+    fn get_named_checkpoint(&self, id: &str) -> Option<crate::NamedCheckpointPin> {
+        self.0.as_ref()?.get_named_checkpoint(id)
+    }
+
+    fn named_checkpoint_dir(&self) -> Option<std::path::PathBuf> {
+        self.0.as_ref()?.named_checkpoint_dir()
+    }
+
     // The hooks a pooled store drives on its tiers. Each must reach them: a default here
     // would leave the tiers announcing nothing, never exporting and never spilling.
 }

@@ -7316,6 +7316,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
         (state, runtime, telemetry, hold_scored, hold_all)
@@ -9572,6 +9573,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 
@@ -9900,6 +9902,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
 
@@ -10218,6 +10221,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
             })
         };
@@ -10490,6 +10494,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             qos: None,
         });
         let _ = base_rt.close();
@@ -10781,6 +10786,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
                 traces: Arc::new(super::super::traces::TraceStore::default()),
+                streams: Arc::new(crate::stream::StreamManager::default()),
                 qos: None,
             })
         };

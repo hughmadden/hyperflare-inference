@@ -373,11 +373,12 @@ pub(super) fn validate_startup(
 /// Builds the locked-down HTTP router for signed QoS mode.
 ///
 /// Only exact `GET /health`, `GET /metrics`, `GET /v1/models` (filtered strictly to
-/// `VerifierConfig::targets`), and signed `POST /v1/chat/completions` are exposed.
+/// `VerifierConfig::targets`), signed `POST /v1/chat/completions`, and authenticated
+/// exact `/v1/streams/*` routes are exposed.
 /// All other paths (including `/admin/*`, `/v1/sleep`, `/v1/wake_up`, `/v1/cache/reset`,
 /// `/v1/worker`, `/v1/responses`, `/v1/messages`, `/v1/completions`, `/v1/images/*`,
 /// gRPC), methods, trailing slashes, WebSocket upgrades, model POST aliases, and
-/// chat/model/health query strings fail closed with HTTP 404 before authentication,
+/// unallowlisted query strings fail closed with HTTP 404 before authentication,
 /// wake, or ingress admission.
 pub(super) fn router(
     state: Arc<HttpState>,
@@ -415,9 +416,17 @@ pub(super) fn router(
         ))
         .route_layer(middleware::from_fn(only_exact_get_metrics));
 
+    let streams_allowlist = crate::stream::http::router(state.clone())
+        .route_layer(middleware::from_fn_with_state(state.clone(), admit_control))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .route_layer(middleware::from_fn(
+            crate::stream::http::only_exact_managed_streams,
+        ));
+
     Router::new()
         .merge(models_only)
         .merge(chat_only)
+        .merge(streams_allowlist)
         .merge(health_only)
         .merge(metrics_only)
         .method_not_allowed_fallback(unsupported_route)

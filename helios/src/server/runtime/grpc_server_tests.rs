@@ -325,6 +325,7 @@ async fn spawn_grpc_http_server_with_admin(
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         traces: Arc::new(crate::server::traces::TraceStore::default()),
+        streams: Arc::new(crate::stream::StreamManager::default()),
         aliases,
         overlays: crate::server::overlays::OverlayManager::empty(),
         observatory: crate::server::observatory::ObservatoryState::empty(),
@@ -4026,6 +4027,7 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         traces: Arc::new(crate::server::traces::TraceStore::default()),
+        streams: Arc::new(crate::stream::StreamManager::default()),
         qos: None,
     });
 

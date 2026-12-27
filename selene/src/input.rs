@@ -231,6 +231,7 @@ struct Owner {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: Arc<Mutex<InputStats>>,
     directory_guard: Mutex<Option<super::record::DirectoryLock>>,
+    directory: Option<PathBuf>,
 }
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -291,6 +292,7 @@ impl InputStore {
         let invalidations: Arc<Mutex<Vec<InputKey>>> = Arc::new(Mutex::new(Vec::new()));
         let worker_invalidations = invalidations.clone();
         let (ready, startup) = mpsc::sync_channel(1);
+        let owner_directory = directory.clone();
         let thread = std::thread::Builder::new()
             .name("flare-input-records".into())
             .spawn(move || {
@@ -349,8 +351,13 @@ impl InputStore {
                 thread: Mutex::new(Some(thread)),
                 stats,
                 directory_guard: Mutex::new(None),
+                directory: owner_directory,
             }),
         })
+    }
+    /// Return the disk directory backing this store (`--prefix-cache-disk`), if configured.
+    pub fn directory(&self) -> Option<&Path> {
+        self.owner.directory.as_deref()
     }
     pub fn source_guard(&self, key: InputKey) -> std::sync::MutexGuard<'_, ()> {
         let index = u64::from_le_bytes(key[..8].try_into().unwrap()) as usize

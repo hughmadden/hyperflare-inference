@@ -29,6 +29,7 @@ pub mod geometry;
 pub use shared::index;
 pub mod input;
 pub mod memory;
+pub mod named_pins;
 pub mod offload;
 pub mod plan;
 pub mod pool;
@@ -53,6 +54,7 @@ pub use store::{
     StoreEvent, StoreOutcome, StoreReason, StoreStats, fork_dedup_profitable,
     standalone_spill_profitable, worth_fetching, worth_restore, worth_transfer,
 };
+pub use named_pins::{NamedCheckpointPin, NamedPinStatus};
 pub use vocab::{CheckpointId, HASH_BLOCK_TOKENS, History, PageId, PrefixKey, StateSlotId};
 
 pub use shared::{Tier, wire::CaptureRole};

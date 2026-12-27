@@ -3795,6 +3795,31 @@ impl HostStore for CompositeStore {
         self.stale.clear();
         disk.and(memory)
     }
+
+    fn pin_named_checkpoint(
+        &mut self,
+        id: &str,
+        key: PrefixKey,
+        metadata_json: Option<String>,
+    ) -> Result<crate::NamedPinStatus> {
+        self.disk.pin_named_checkpoint(id, key, metadata_json)
+    }
+
+    fn unpin_named_checkpoint(&mut self, id: &str) -> Result<bool> {
+        self.disk.unpin_named_checkpoint(id)
+    }
+
+    fn list_named_checkpoints(&self) -> Vec<crate::NamedCheckpointPin> {
+        self.disk.list_named_checkpoints()
+    }
+
+    fn get_named_checkpoint(&self, id: &str) -> Option<crate::NamedCheckpointPin> {
+        self.disk.get_named_checkpoint(id)
+    }
+
+    fn named_checkpoint_dir(&self) -> Option<std::path::PathBuf> {
+        self.disk.named_checkpoint_dir()
+    }
 }
 
 impl crate::store::TierStore for CompositeStore {

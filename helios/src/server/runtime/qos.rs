@@ -124,13 +124,13 @@ pub(super) enum StopEmit {
 
 /// One-shot mask transition disposition shared between live completion and
 /// post-cancel drain accounting.
-pub(super) enum OneShotTransitionAction {
+pub(crate) enum OneShotTransitionAction {
     ToggleInPlace,
     CheckpointPark,
     Rollback,
 }
 
-pub(super) fn decide_one_shot_clear_core(
+pub(crate) fn decide_one_shot_clear_core(
     skipped: u32,
     has_pending: bool,
     has_error: bool,

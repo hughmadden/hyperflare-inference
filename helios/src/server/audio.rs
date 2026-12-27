@@ -3210,6 +3210,7 @@ mod tests {
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
                 traces: Arc::new(crate::server::traces::TraceStore::default()),
+                streams: Arc::new(crate::stream::StreamManager::default()),
                 aliases: crate::server::models::ModelAliases::empty_for_test(
                     runtime.config(),
                     capabilities.clone(),
@@ -4386,6 +4387,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::new(super::super::traces::TraceStore::default()),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: super::super::models::ModelAliases::empty_for_test(
                 runtime.config(),
                 capabilities,
@@ -4632,6 +4634,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             traces: Arc::clone(&srv.state.traces),
+            streams: Arc::new(crate::stream::StreamManager::default()),
             aliases: Arc::clone(&srv.state.aliases),
             overlays: Arc::clone(&srv.state.overlays),
             observatory: Arc::clone(&srv.state.observatory),

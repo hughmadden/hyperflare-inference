@@ -562,7 +562,7 @@ impl Generation {
     }
 
     /// Scoring consumers validate the native output without a protocol encoder.
-    pub(super) fn complete_output(&self) {
+    pub(crate) fn complete_output(&self) {
         let &(_, reason) = self
             .outcome
             .state
@@ -581,7 +581,7 @@ impl Generation {
         self.outcome.record_completed(reason);
     }
 
-    pub(super) fn fail_output(&self) {
+    pub(crate) fn fail_output(&self) {
         // Record failure before signalling cancellation so the worker cannot
         // classify the aborted request as cancelled.
         self.outcome.record_failed();
@@ -1537,7 +1537,7 @@ pub struct WakeReport {
     pub restored_bytes: u64,
 }
 
-mod qos;
+pub(crate) mod qos;
 
 struct PendingCacheReset {
     reply: mpsc::SyncSender<Result<crate::execution::CacheResetReport>>,
@@ -2993,7 +2993,7 @@ impl ModelRuntime {
         Ok(generations)
     }
 
-    pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
+    pub(crate) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         self.input_store.as_ref()
     }
 
@@ -3323,7 +3323,7 @@ impl ModelRuntime {
         self.enqueue_many(prompts, None, false, None)
     }
 
-    pub(super) fn generate_for_output(
+    pub(crate) fn generate_for_output(
         &self,
         prompts: Vec<Prompt>,
         observation: Option<bool>,

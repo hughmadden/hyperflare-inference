@@ -36,6 +36,8 @@ pub mod scheduler;
 pub mod security;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "server")]
+pub mod stream;
 pub mod startup;
 
 #[cfg(feature = "frontend")]

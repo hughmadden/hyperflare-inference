@@ -831,6 +831,7 @@ async fn spawn_fixture_with_extras(
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         traces: Arc::new(crate::server::traces::TraceStore::default()),
+        streams: Arc::new(crate::stream::StreamManager::default()),
         qos: opts.managed,
     });
     let app = router(state.clone(), &served_names, opts.max_body_bytes)
@@ -1250,6 +1251,10 @@ async fn qos_managed_router_rejects_unsupported_routes_before_auth_wake_or_ingre
         ("POST", "/health", &[], Some(b"{}")),
         ("POST", "/metrics", &[], Some(b"{}")),
         ("HEAD", "/metrics", &[], None),
+        ("GET", "/v1/streams/", &[], None),
+        ("GET", "/v1/streams?foo=1", &[], None),
+        ("POST", "/v1/streams/s1/unknown", &[], Some(b"{}")),
+        ("GET", "/v1/streams/s1/telemetry?bad=1", &[], None),
     ];
 
     for &(method, target, extra, body) in cases {
@@ -1360,6 +1365,25 @@ async fn qos_signed_chat_completions_nonstreaming_streaming_aliases_and_backend_
     assert!(
         model_ids.contains(&"DeepSeek-V4.1-Flash-1214-Uncensored"),
         "{model_ids:?}"
+    );
+    // Exact /v1/streams routes are allowlisted behind configured backend auth.
+    assert_eq!(
+        send_http(fixture.addr, "GET", "/v1/streams", &[], None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        send_http(
+            fixture.addr,
+            "GET",
+            "/v1/streams",
+            &[("Authorization", "Bearer backend-secret")],
+            None,
+        )
+        .await
+        .status,
+        200
     );
 
     let base_body = br#"{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hello"}],"max_tokens":2}"#;
@@ -3131,6 +3155,7 @@ async fn qos_http_ingress_discounts_in_flight_vip_permits_for_ordinary_traffic()
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         traces: Arc::new(crate::server::traces::TraceStore::default()),
+        streams: Arc::new(crate::stream::StreamManager::default()),
         qos: Some(ManagedQos::for_test(&verifier, UploadLimiter::new(1024 * 1024))),
     };
 
@@ -3539,6 +3564,7 @@ async fn qos_signed_subject_isolates_prefix_cache_ignores_owner_header_and_honor
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         traces: Arc::new(crate::server::traces::TraceStore::default()),
+        streams: Arc::new(crate::stream::StreamManager::default()),
         qos: Some(ManagedQos::for_test(&verifier, UploadLimiter::new(1024 * 1024))),
     });
     let app = router(state.clone(), &served_names, 1024 * 1024)
@@ -3781,6 +3807,7 @@ async fn qos_separated_admin_bind_serves_admin_only_blocks_chat_and_asserts_port
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         traces: Arc::new(crate::server::traces::TraceStore::default()),
+        streams: Arc::new(crate::stream::StreamManager::default()),
         qos: Some(ManagedQos::for_test(&verifier, UploadLimiter::new(1024 * 1024))),
     });
 
