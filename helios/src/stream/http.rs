@@ -290,7 +290,10 @@ impl ResumeLease {
         ))
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, st: &mut StreamState) {
+        if st.feeding == Some(self.generation) {
+            st.feeding = None;
+        }
         self.completed = true;
     }
 }
@@ -819,7 +822,7 @@ async fn resume_stream(
             "stop"
         }
         .to_owned();
-        lease.finish();
+        lease.finish(&mut st);
         ResumeResponse {
             stream_id: st.id.clone(),
             generation: st.generation,

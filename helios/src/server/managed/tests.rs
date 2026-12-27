@@ -4169,3 +4169,90 @@ fn qos_startup_accepts_lora_overlay_aliases_and_dual_ephemeral_binds() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn stream_resume_clears_feeding_before_response_and_allows_back_to_back_resume() {
+    let fixture = spawn_fixture(FixtureOptions {
+        aliases: false,
+        api_key: Some("stream-lease-test-key".into()),
+        managed: None,
+        max_body_bytes: 1024 * 1024,
+        wake_on_request: false,
+        sleep_controller: None,
+    })
+    .await;
+    let auth = [
+        ("Authorization", "Bearer stream-lease-test-key"),
+        ("Content-Type", "application/json"),
+    ];
+
+    let create_body = br#"{"stream_id":"lease-check","system_prompt":"You are concise."}"#;
+    let created = send_http(fixture.addr, "POST", "/v1/streams", &auth, Some(create_body)).await;
+    assert_eq!(created.status, 201, "{}", String::from_utf8_lossy(&created.body));
+
+    let input_body = br#"{"role":"user","text":"hello absorb","delivery":"now"}"#;
+    let posted = send_http(
+        fixture.addr,
+        "POST",
+        "/v1/streams/lease-check/inputs",
+        &auth,
+        Some(input_body),
+    )
+    .await;
+    assert_eq!(posted.status, 200, "{}", String::from_utf8_lossy(&posted.body));
+
+    // 1. absorb: true resume must report unfed.feeding == 0 and unfed.queued == 0 in its own response.
+    let absorb_body = br#"{"max_tokens":0,"absorb":true}"#;
+    let absorbed = send_http(
+        fixture.addr,
+        "POST",
+        "/v1/streams/lease-check/resume",
+        &auth,
+        Some(absorb_body),
+    )
+    .await;
+    assert_eq!(absorbed.status, 200, "{}", String::from_utf8_lossy(&absorbed.body));
+    let absorbed_json = absorbed.json();
+    assert_eq!(absorbed_json["stop_reason"], "absorbed", "{absorbed_json}");
+    assert_eq!(absorbed_json["unfed"]["feeding"], 0, "{absorbed_json}");
+    assert_eq!(absorbed_json["unfed"]["inbox"], 0, "{absorbed_json}");
+    assert_eq!(absorbed_json["unfed"]["held_tools"], 0, "{absorbed_json}");
+    assert_eq!(absorbed_json["unfed"]["parked_images"], 0, "{absorbed_json}");
+    assert_eq!(absorbed_json["unfed"]["prefill_fences"], 0, "{absorbed_json}");
+
+    // 2. Back-to-back normal resume must succeed (no 409 Conflict) and also report unfed.feeding == 0.
+    let normal_body = br#"{"max_tokens":2,"absorb":false}"#;
+    let resumed_1 = send_http(
+        fixture.addr,
+        "POST",
+        "/v1/streams/lease-check/resume",
+        &auth,
+        Some(normal_body),
+    )
+    .await;
+    assert_eq!(resumed_1.status, 200, "{}", String::from_utf8_lossy(&resumed_1.body));
+    let r1_json = resumed_1.json();
+    assert_eq!(r1_json["unfed"]["feeding"], 0, "{r1_json}");
+    assert_eq!(r1_json["unfed"]["inbox"], 0, "{r1_json}");
+    assert_eq!(r1_json["unfed"]["held_tools"], 0, "{r1_json}");
+    assert_eq!(r1_json["unfed"]["parked_images"], 0, "{r1_json}");
+    assert_eq!(r1_json["unfed"]["prefill_fences"], 0, "{r1_json}");
+
+    let resumed_2 = send_http(
+        fixture.addr,
+        "POST",
+        "/v1/streams/lease-check/resume",
+        &auth,
+        Some(normal_body),
+    )
+    .await;
+    assert_eq!(resumed_2.status, 200, "{}", String::from_utf8_lossy(&resumed_2.body));
+    let r2_json = resumed_2.json();
+    assert_eq!(r2_json["unfed"]["feeding"], 0, "{r2_json}");
+    assert_eq!(r2_json["unfed"]["inbox"], 0, "{r2_json}");
+    assert_eq!(r2_json["unfed"]["held_tools"], 0, "{r2_json}");
+    assert_eq!(r2_json["unfed"]["parked_images"], 0, "{r2_json}");
+    assert_eq!(r2_json["unfed"]["prefill_fences"], 0, "{r2_json}");
+
+    fixture.serving.abort();
+}

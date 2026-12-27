@@ -1,15 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Synced from flashinfer/experimental/b12x/comm/roce/_hub_spoke_tuning.py (branch feat/afd-roce-exl3-autotune @ 3da6165c2).
+# Synced from flashinfer/experimental/b12x/comm/roce/_hub_spoke_tuning.py (branch feat/afd-roce-exl3-autotune @ 38ec8c52e).
 
-"""Tunable collective contract for hub-and-spoke RoCE transport."""
+"""Tunable collective contract for hub-and-spoke RoCE transport.
+
+Covers asymmetric coordinator-to-compute-peer dispatch/combine exchanges without
+assuming symmetric all-to-all QPs or peer-to-peer collective links. Declaration
+and validation never discover HCAs, open sockets, or connect a proxy.
+"""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
 from b12x.preparation import (
+    AutotuneEffort,
     CollectiveBucket,
     CollectiveGrid,
     FrozenMapping,
@@ -18,6 +24,7 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
+from b12x.preparation._efficiency import capture_autotune_effort
 
 
 HUB_SPOKE_SURFACES = (
@@ -31,6 +38,7 @@ RAIL_MODES = ("single_rail", "dual_stripe")
 POLL_BACKOFF_NS_CANDIDATES = (0, 32, 64, 128)
 TRANSFER_PATHS = ("sm_copy",)
 
+# Coarse token-regime intervals matching decode, verify, short prefill, and bulk prefill.
 PAYLOAD_TOKEN_BUCKETS: tuple[tuple[int, int], ...] = (
     (1, 16),
     (17, 128),
@@ -41,6 +49,8 @@ PAYLOAD_TOKEN_BUCKETS: tuple[tuple[int, int], ...] = (
 
 @dataclass(frozen=True, kw_only=True)
 class RoceHubSpokeQuery:
+    """Topology, link, and payload metadata for one hub-and-spoke exchange."""
+
     surface: str
     world_size: int
     rank: int
@@ -57,6 +67,8 @@ class RoceHubSpokeQuery:
 
 @dataclass(frozen=True, kw_only=True)
 class RoceHubSpokeConfig:
+    """Selected launch and striping parameters for a hub-and-spoke exchange."""
+
     backend: str = "native"
     copy_threads: int = 256
     copy_blocks: int = 4
@@ -74,6 +86,7 @@ def _token_bucket_bounds(token_count: int) -> tuple[int, int]:
     for low, high in PAYLOAD_TOKEN_BUCKETS:
         if low <= tokens <= high:
             return (low, high)
+    # Above 8192 tokens, bucket in power-of-two upper intervals.
     upper = 1 << (tokens - 1).bit_length()
     return (upper // 2 + 1, upper)
 
@@ -108,16 +121,14 @@ def _validate_query(query: RoceHubSpokeQuery, _device) -> None:
 
 def _allowed_rails(query: RoceHubSpokeQuery) -> tuple[str, ...]:
     if query.hca_count >= 2:
-        return ("dual_stripe",)
+        return RAIL_MODES
     return ("single_rail",)
-
-
-def _allowed_poll_backoff_ns() -> tuple[int, ...]:
-    return (0,)
 
 
 def _allowed_transfer_paths(query: RoceHubSpokeQuery) -> tuple[str, ...]:
     del query
+    # Stage 2a/2b use SM mapped-memory staging only; copy-engine DMA plugs in
+    # here once graph capture supports H2D/D2H copy nodes.
     return TRANSFER_PATHS
 
 
@@ -140,9 +151,9 @@ def _validate_config(
         raise ValueError(
             f"rail_mode {config.rail_mode!r} is ineligible for hca_count={query.hca_count}"
         )
-    if config.poll_backoff_ns not in _allowed_poll_backoff_ns():
+    if config.poll_backoff_ns not in POLL_BACKOFF_NS_CANDIDATES:
         raise ValueError(
-            f"poll_backoff_ns must be one of {_allowed_poll_backoff_ns()}, "
+            f"poll_backoff_ns must be one of {POLL_BACKOFF_NS_CANDIDATES}, "
             f"got {config.poll_backoff_ns!r}"
         )
     if config.transfer_path not in _allowed_transfer_paths(query):
@@ -172,7 +183,22 @@ def _default_config(query: RoceHubSpokeQuery, _device) -> RoceHubSpokeConfig:
     )
 
 
-def _parameters(query: RoceHubSpokeQuery, _device) -> ParameterSpace:
+def _parameters(query: RoceHubSpokeQuery, device) -> ParameterSpace:
+    effort = capture_autotune_effort()
+    if effort is AutotuneEffort.OFF:
+        default = _default_config(query, device)
+        return ParameterSpace.create(
+            HUB_SPOKE_TUNING.knobs,
+            values={
+                "backend": (default.backend,),
+                "copy_threads": (default.copy_threads,),
+                "copy_blocks": (default.copy_blocks,),
+                "rail_mode": (default.rail_mode,),
+                "poll_backoff_ns": (default.poll_backoff_ns,),
+                "transfer_path": (default.transfer_path,),
+            },
+            autotune_effort=effort,
+        )
     return ParameterSpace.create(
         HUB_SPOKE_TUNING.knobs,
         values={
@@ -180,17 +206,19 @@ def _parameters(query: RoceHubSpokeQuery, _device) -> ParameterSpace:
             "copy_threads": COPY_THREADS_CANDIDATES,
             "copy_blocks": COPY_BLOCKS_CANDIDATES,
             "rail_mode": _allowed_rails(query),
-            "poll_backoff_ns": _allowed_poll_backoff_ns(),
+            "poll_backoff_ns": POLL_BACKOFF_NS_CANDIDATES,
             "transfer_path": _allowed_transfer_paths(query),
         },
+        autotune_effort=effort,
     )
 
 
 def _collective_signature(query: RoceHubSpokeQuery) -> dict[str, object]:
+    """Isolate collective cache records by link, rail, rank-ordered peers, and payload."""
     return {
         "topology": query.topology,
         "world_size": query.world_size,
-        "peer_identities": query.peer_identities,
+        "peer_identities": tuple(query.peer_identities),
         "hca_count": query.hca_count,
         "link_speed_gbps": query.link_speed_gbps,
         "traffic_class": query.traffic_class,
@@ -207,15 +235,16 @@ def _collective_bucket(query: RoceHubSpokeQuery) -> CollectiveBucket:
     band = PAYLOAD_TOKEN_BUCKETS.index((low, high)) if (low, high) in PAYLOAD_TOKEN_BUCKETS else len(PAYLOAD_TOKEN_BUCKETS)
     return CollectiveBucket(
         identity={
-            "version": 1,
+            "version": 2,
             "topology": query.topology,
             "world_size": query.world_size,
-            "peer_identities": query.peer_identities,
+            "peer_identities": tuple(query.peer_identities),
             "hca_count": query.hca_count,
             "link_speed_gbps": query.link_speed_gbps,
             "traffic_class": query.traffic_class,
             "surface": query.surface,
             "dtype": str(query.call.get("dtype", "bfloat16")),
+            "bytes_per_token": bytes_per_token,
             "token_band": [low, high],
         },
         size_bytes=query.payload_bytes,
@@ -258,7 +287,7 @@ HUB_SPOKE_TUNING = TuningContract(
         Knob(name="copy_threads", values=COPY_THREADS_CANDIDATES, binding=ParameterBinding.COMPILE),
         Knob(name="copy_blocks", values=COPY_BLOCKS_CANDIDATES, binding=ParameterBinding.RUNTIME),
         Knob(name="rail_mode", values=None, binding=ParameterBinding.RUNTIME),
-        Knob(name="poll_backoff_ns", values=None, binding=ParameterBinding.RUNTIME),
+        Knob(name="poll_backoff_ns", values=POLL_BACKOFF_NS_CANDIDATES, binding=ParameterBinding.RUNTIME),
         Knob(name="transfer_path", values=None, binding=ParameterBinding.COMPILE),
     ),
     parameters=_parameters,
