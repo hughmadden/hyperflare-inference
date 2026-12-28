@@ -3397,7 +3397,9 @@ impl GraphExecutor {
                     return Err(error);
                 }
             };
-        let speculative_survival = if reads_speculative_survival(&self.manifest.graphs[pending.graph_index]) {
+        let speculative_survival = if !self.manifest.is_hub_spoke_compute_peer()
+            && reads_speculative_survival(&self.manifest.graphs[pending.graph_index])
+        {
             frame.survival.as_ref().map(|readback| {
                 let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
                 // SAFETY: The completion transfer protects this frame's retained feedback bytes.
@@ -3452,7 +3454,8 @@ impl GraphExecutor {
             speculative_survival,
             outputs,
             video_outputs,
-            proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
+            proposal_confidence: if !self.manifest.is_hub_spoke_compute_peer()
+                && self.manifest.graphs[pending.graph_index].confidence_width > 0
             {
                 let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
                 let graph = &self.manifest.graphs[pending.graph_index];
