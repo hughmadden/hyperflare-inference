@@ -299,8 +299,8 @@ def declare_weights(roots, *, components, layers=('layers',), tuned=(), aliases=
         roots = {'weights': roots}
     if not roots:
         raise ValueError('weight declarations require at least one root')
-    if not components:
-        raise ValueError('weight declarations require declared components')
+    if not components and not layers:
+        raise ValueError('weight declarations require declared components or layers')
     if isinstance(components, Mapping):
         entries = tuple((str(path), str(group)) for path, group in components.items())
     else:
