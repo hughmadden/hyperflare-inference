@@ -431,7 +431,7 @@ class CollectivePreparation:
     race. It is unused after graph handoff.
     """
 
-    def __init__(self, group, *, timeout=timedelta(minutes=2)):
+    def __init__(self, group, *, timeout=timedelta(minutes=20)):
         if dist.get_backend(group) != "gloo":
             raise ValueError("collective preparation requires a Gloo control group")
         self.group = group
