@@ -312,21 +312,30 @@ pub fn peer(
         transport.connect(&records)?;
         rendezvous::report_connected(&mut stream)?;
         phase.finish(connected(&transport));
-        let phase = progress.phase("Join host prefix stores", None);
-        let records = flare_helios::offload::shard::join_peer_with_codecs(
-            owner.offload(),
-            owner.gpu_codec_cubins().to_vec(),
-            owner.copy_gate(),
-            Some(&owner.gpu_codecs()),
-            owner.offload_hub(),
-            &mut stream,
-            cluster.rank,
-            cluster.world,
-        )?;
-        phase.finish(match &records {
-            Some(service) => service.summary.clone(),
-            None => "none".to_owned(),
+        let is_hub_spoke = owner.cluster().is_some_and(|c| {
+            c.topology == flare_helios::runtime_core::wire::ClusterTopology::TopologyHubSpoke
         });
+        let phase = progress.phase("Join host prefix stores", None);
+        let records = if is_hub_spoke {
+            phase.finish("hub-spoke (coordinator-local)");
+            None
+        } else {
+            let records = flare_helios::offload::shard::join_peer_with_codecs(
+                owner.offload(),
+                owner.gpu_codec_cubins().to_vec(),
+                owner.copy_gate(),
+                Some(&owner.gpu_codecs()),
+                owner.offload_hub(),
+                &mut stream,
+                cluster.rank,
+                cluster.world,
+            )?;
+            phase.finish(match &records {
+                Some(service) => service.summary.clone(),
+                None => "none".to_owned(),
+            });
+            records
+        };
         Ok(Joined {
             streams: stream,
             transport: Arc::new(transport),

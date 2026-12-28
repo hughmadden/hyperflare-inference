@@ -3814,6 +3814,7 @@ pub(super) fn capacities(
 
 struct CachePlanRequest<'a> {
     zero_kv: bool,
+    hub_spoke: bool,
     active: u64,
     width: u64,
     page_tokens: u64,
@@ -4045,9 +4046,17 @@ fn resolve_cache_plan(
     let local_pages = host_kv_plan.device_pages + host_kv_plan.host_pages;
     // Fewer pages only shrink KV, and fewer rows only shrink snapshot slots, so the smallest
     // capacity any rank can back fits every rank.
-    let (rows, pages) = agree.caches((local_rows, local_pages))?;
+    let (rows, pages) = if req.hub_spoke {
+        (local_rows, local_pages)
+    } else {
+        agree.caches((local_rows, local_pages))?
+    };
     let local_device_pages = host_kv_plan.device_pages.min(pages);
-    let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
+    let cluster_device_pages = if req.hub_spoke {
+        local_device_pages
+    } else {
+        agree.device_pages(local_device_pages)?.min(pages)
+    };
     Ok(ResolvedCachePlan {
         local_rows,
         local_pages,
@@ -4195,9 +4204,37 @@ impl NativeModel {
                 .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
         });
         let raw_page_tokens = self.server_config["page_tokens"].as_u64().unwrap_or(0);
-        let is_compute_peer = self.cluster().is_some_and(|c| {
-            c.topology == super::protobuf::wire::ClusterTopology::TopologyHubSpoke && c.rank != 0
+        let is_hub_spoke = self.cluster().is_some_and(|c| {
+            c.topology == super::protobuf::wire::ClusterTopology::TopologyHubSpoke
         });
+        let is_compute_peer = is_hub_spoke && self.cluster().is_some_and(|c| c.rank != 0);
+        if is_compute_peer {
+            if probe {
+                return Ok(CacheSizing::CandidateFits(true));
+            }
+            for (rank, core) in self.ranks.iter_mut().zip(cores.iter_mut()) {
+                rank.cache = None;
+                rank.execution = core.execution.clone();
+                for allocation in &mut core.allocations {
+                    allocation.sizing = None;
+                }
+            }
+            self.server_config["state_rows"] = 0u64.into();
+            self.server_config["snapshots"] = 0u64.into();
+            self.server_config["pages"] = 0u64.into();
+            progress
+                .phase("Plan cache", None)
+                .finish("compute peer · zero KV");
+            return Ok(CacheSizing::Allocated(PlannedHostBudgets {
+                offload_host: None,
+                max_sequence_pages: None,
+                async_transfer_host_caps: vec![0; cores.len()],
+                capacity_publication: PendingCapacityPublication {
+                    targets: Vec::new(),
+                    values: [0, 0],
+                },
+            }));
+        }
         let zero_kv = !has_kv_planes && raw_page_tokens == 0 && contract.cache.page_tokens == 0;
         if zero_kv && !is_compute_peer {
             if options.prefix_cache.enabled()
@@ -4531,7 +4568,7 @@ impl NativeModel {
             );
             loaded_bytes.push(loaded / share);
         }
-        let peers = if let Some(cluster) = self.cluster().filter(|_| !probe) {
+        let peers = if let Some(cluster) = self.cluster().filter(|_| !probe && !is_hub_spoke) {
             agree.pool(crate::offload::shard::PoolOffer {
                 enabled: options.prefix_cache.pool.is_some(),
                 identity: if options.prefix_cache.pool.is_some() {
@@ -4630,7 +4667,9 @@ impl NativeModel {
                 .iter()
                 .map(|rank| crate::cuda::device_uuid(rank.device))
                 .collect::<Result<Vec<_>>>()?;
-            let cluster = self.cluster().map(|cluster| cluster.world);
+            let cluster = (!is_hub_spoke)
+                .then(|| self.cluster().map(|cluster| cluster.world))
+                .flatten();
             let attachment = crate::offload::pool::start(
                 &mut self.offload,
                 flare_selene::pool::PoolBuilder {
@@ -5080,7 +5119,7 @@ impl NativeModel {
                 }
                 Err(error) => return Err(error.into_error()),
             };
-            agreed_pools = if probe {
+            agreed_pools = if probe || is_hub_spoke {
                 local_pools.clone()
             } else {
                 agree.device_pools(&local_pools)?
@@ -5142,7 +5181,7 @@ impl NativeModel {
             if probe {
                 return Ok(CacheSizing::CandidateFits(fits));
             }
-            if let Some(cluster) = self.cluster() {
+            if !is_hub_spoke && let Some(cluster) = self.cluster() {
                 fits = agree.all_ranks_accept(fits, cluster.world)?;
             }
             if !fits {
@@ -5193,6 +5232,7 @@ impl NativeModel {
             &replicated_kv_allocs,
             CachePlanRequest {
                 zero_kv,
+                hub_spoke: is_hub_spoke,
                 active: active as u64,
                 width,
                 page_tokens,
@@ -5207,7 +5247,9 @@ impl NativeModel {
                 host_vmm_supported,
                 host_vmm_snapshot_cfg,
                 host_vmm_snapshots_capable,
-                cluster_world: self.cluster().map(|cluster| cluster.world),
+                cluster_world: (!is_hub_spoke)
+                    .then(|| self.cluster().map(|cluster| cluster.world))
+                    .flatten(),
             },
             capture_reserve,
             |host_kv_total_bytes| {
@@ -11479,6 +11521,7 @@ Threads:\t48
                     &replicated,
                     CachePlanRequest {
                         zero_kv: false,
+                        hub_spoke: false,
                         active: 1,
                         width: 8,
                         page_tokens: 128,
@@ -11508,6 +11551,7 @@ Threads:\t48
                     &replicated,
                     CachePlanRequest {
                         zero_kv: false,
+                        hub_spoke: false,
                         active: 1,
                         width: 8,
                         page_tokens: 128,
@@ -11606,6 +11650,7 @@ Threads:\t48
             &replicated,
             CachePlanRequest {
                 zero_kv: false,
+                hub_spoke: false,
                 active: 1,
                 width: 8,
                 page_tokens: 128,
@@ -11643,5 +11688,64 @@ Threads:\t48
         let device_bytes =
             row_backing_bytes(&core, execution).unwrap() + bytes(&core, 1, plan.pages).unwrap();
         assert!(device_bytes + expected_pt_bytes <= available);
+    }
+
+    #[test]
+    fn hub_spoke_resolve_cache_plan_skips_cluster_agreement() {
+        struct PanicAgreement;
+        impl super::super::model::CacheAgreement for PanicAgreement {
+            fn caches(&mut self, _local: (u64, u64)) -> Result<(u64, u64)> {
+                panic!("hub-spoke coordinator must not call agree.caches");
+            }
+            fn device_pages(&mut self, _local_device: u64) -> Result<u64> {
+                panic!("hub-spoke coordinator must not call agree.device_pages");
+            }
+            fn all_ranks_accept(&mut self, _local: bool, _world: usize) -> Result<bool> {
+                panic!("hub-spoke coordinator must not call agree.all_ranks_accept");
+            }
+        }
+        let align = 2usize << 20;
+        let core = split_plane_core(align, 3_460_000, 4096, &[("kv", 2u64 << 20, 4096, false)]);
+        let execution = 9u64;
+        let avail = row_backing_bytes(&core, execution).unwrap() + bytes(&core, 1, 200).unwrap();
+        let empty_map = std::collections::HashMap::new();
+        let pt_budget = incoming_host_pt_budget_from_maps(
+            &[(0, &empty_map)],
+            std::slice::from_ref(&core),
+            execution,
+        );
+        let replicated = std::collections::HashSet::new();
+        let mut agree = PanicAgreement;
+        let plan = resolve_cache_plan(
+            std::slice::from_ref(&core),
+            &[avail],
+            &replicated,
+            CachePlanRequest {
+                zero_kv: false,
+                hub_spoke: true,
+                active: 1,
+                width: 8,
+                page_tokens: 128,
+                page_width: 128,
+                virtual_pages: 4096,
+                ceiling: None,
+                auto_floor_pages: 0,
+                extend: KvCacheExtend::Off,
+                host_ram_available: 0,
+                local_ranks: 1,
+                host_pt_budget: &pt_budget,
+                host_vmm_supported: false,
+                host_vmm_snapshot_cfg: super::super::cache_memory::HostVmmSnapshotConfig::default(),
+                host_vmm_snapshots_capable: false,
+                cluster_world: None,
+            },
+            |_, _| Some(0),
+            |_| Ok(0),
+            &mut agree,
+        )
+        .unwrap();
+        assert_eq!(plan.pages, 200);
+        assert_eq!(plan.local_device_pages, 200);
+        assert_eq!(plan.cluster_device_pages, 200);
     }
 }

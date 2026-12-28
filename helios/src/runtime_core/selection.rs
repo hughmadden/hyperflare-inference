@@ -362,7 +362,47 @@ impl LoadOptions {
     }
 
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+        self.select_for(cores, config, false)
+    }
+
+    pub(super) fn select_for(
+        &self,
+        cores: &mut [Core],
+        config: &mut Value,
+        is_compute_peer: bool,
+    ) -> Result<usize> {
         self.validate_limits(config["prefill_chunk_size"].as_u64())?;
+        if is_compute_peer
+            && let Some(contract_graphs) = config
+                .pointer("/model_contract/graphs")
+                .and_then(Value::as_array)
+        {
+            for core in cores.iter_mut() {
+                if let Some(exec) = core.execution.as_mut() {
+                    for graph in &mut exec.graphs {
+                        if graph.copy_proposals.is_none()
+                            && let Some(semantic) = contract_graphs.iter().find(|candidate| {
+                                candidate.get("graph").and_then(Value::as_str)
+                                    == Some(graph.name.as_str())
+                            })
+                            && let Some(value) =
+                                semantic.get("copy_proposals").filter(|value| !value.is_null())
+                        {
+                            graph.copy_proposals = Some(super::protobuf::wire::CopyProposalCapability {
+                                copy_only: value
+                                    .get("copy_only")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                stochastic_exact: value
+                                    .get("stochastic_exact")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let execution = cores
             .first()
             .and_then(|p| p.execution.as_ref())
@@ -375,6 +415,7 @@ impl LoadOptions {
         let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
         let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
         if zero_kv
+            && !is_compute_peer
             && (self.prefix_cache.enabled()
                 || self.prefix_cache.compression != crate::offload::KvCompression::Off)
         {
@@ -382,7 +423,7 @@ impl LoadOptions {
                 "prefix cache offload is not supported for models without a KV cache",
             ));
         }
-        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Auto {
+        if zero_kv && !is_compute_peer && self.kv_cache_limit != super::KvCacheLimit::Auto {
             return Err(invalid(
                 "KV cache limits are not supported for models without a KV cache",
             ));
@@ -695,17 +736,26 @@ impl LoadOptions {
                 )));
             }
             if saw_text {
-                for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
+                let required_kinds: &[&str] = if is_compute_peer {
+                    &[if enabled { "speculative" } else { "decode" }]
+                } else {
+                    &["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }]
+                };
+                for &kind in required_kinds {
                     if !execution.graphs.iter().any(|g| g.kind == kind && (kind != "speculative" || g.token_capacity == 1)) {
                         return Err(invalid(format!("rank {rank} lacks {kind} graph within selected generation geometry")));
                     }
                 }
-                let lifecycle_batches: BTreeSet<u64> = execution
-                    .graphs
-                    .iter()
-                    .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
-                    .map(|g| g.batch_capacity)
-                    .collect();
+                let lifecycle_batches: BTreeSet<u64> = if is_compute_peer {
+                    BTreeSet::new()
+                } else {
+                    execution
+                        .graphs
+                        .iter()
+                        .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
+                        .map(|g| g.batch_capacity)
+                        .collect()
+                };
                 for batch in &lifecycle_batches {
                     for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
                         if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
@@ -4864,6 +4914,107 @@ mod tests {
                 "speculative omni selection dropped required graph kind {required_kind}"
             );
         }
+    }
+
+    #[test]
+    fn compute_peer_select_reconciles_copy_proposals_and_skips_lifecycle_graphs() {
+        let make_peer = || {
+            let mut peer = core();
+            let exec = peer.execution.as_mut().unwrap();
+            exec.completion_token_capacity = 64;
+            exec.graphs.retain(|g| {
+                !matches!(
+                    g.kind.as_str(),
+                    "init" | "restore" | "snapshot" | "resume" | "vision"
+                )
+            });
+            exec.graphs.push(wire::ExecutionGraph {
+                name: "copy-speculative1x16".into(),
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                estimated_duration_ns: 1000,
+                batch_capacity: 1,
+                token_capacity: 16,
+                packed_token_capacity: 16,
+                draft_tokens: Some(15),
+                verify_tokens: Some(16),
+                draft_source: wire::DraftSource::Mtp as i32,
+                copy_proposals: None,
+                ..Default::default()
+            });
+            let kept: HashSet<String> = exec.graphs.iter().map(|g| g.name.clone()).collect();
+            peer.graphs.retain(|g| kept.contains(&g.name));
+            if !peer.graphs.iter().any(|g| g.name == "copy-speculative1x16") {
+                let func_id = peer.functions.len();
+                peer.functions.push(Function {
+                    id: func_id,
+                    module: "copy-speculative1x16".into(),
+                    symbol: "kernel".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                });
+                peer.modules.push(Module {
+                    name: "copy-speculative1x16".into(),
+                    file: "copy-speculative1x16.cubin".into(),
+                    globals: vec![],
+                });
+                peer.graphs.push(Graph {
+                    name: "copy-speculative1x16".into(),
+                    flags: 0,
+                    resource: "copy-speculative1x16".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![func_id],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                });
+            }
+            peer
+        };
+        let make_cfg = || {
+            let mut cfg = config();
+            cfg["speculative_widths"] = serde_json::json!([1, 2, 3, 4, 5, 6, 16]);
+            cfg["speculative_token_capacity"] = serde_json::json!(24);
+            cfg["model_contract"] = serde_json::json!({
+                "graphs": [{
+                    "graph": "copy-speculative1x16",
+                    "copy_proposals": {
+                        "copy_only": true,
+                        "stochastic_exact": true
+                    }
+                }]
+            });
+            cfg
+        };
+        let opts = LoadOptions {
+            max_concurrency: Some(2),
+            mtp_draft_tokens: Some(5),
+            adaptive_verification: Some(true),
+            cluster_rank: Some(1),
+            ..Default::default()
+        };
+        let mut peer_cores = [make_peer()];
+        let mut peer_cfg = make_cfg();
+        opts.select_for(&mut peer_cores, &mut peer_cfg, true).unwrap();
+        let copy_graph = peer_cores[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .find(|g| g.name == "copy-speculative1x16")
+            .expect("copy-speculative1x16 retained on compute peer");
+        assert_eq!(
+            copy_graph.copy_proposals,
+            Some(wire::CopyProposalCapability {
+                copy_only: true,
+                stochastic_exact: true,
+            })
+        );
+
+        let mut sym_cores = [make_peer()];
+        let mut sym_cfg = make_cfg();
+        assert!(opts.select_for(&mut sym_cores, &mut sym_cfg, false).is_err());
     }
 
 }

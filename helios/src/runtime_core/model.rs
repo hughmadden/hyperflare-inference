@@ -819,7 +819,10 @@ impl LoadCatalog {
             }
         }
         server_config["assets"] = assets.into();
-        let prepared_active = options.select(&mut cores, &mut server_config)?;
+        let is_compute_peer = cluster.as_ref().is_some_and(|c| {
+            c.topology == super::protobuf::wire::ClusterTopology::TopologyHubSpoke && c.rank != 0
+        });
+        let prepared_active = options.select_for(&mut cores, &mut server_config, is_compute_peer)?;
         let had_copy_only = cores
             .first()
             .is_some_and(super::selection::has_copy_only_graphs);
@@ -854,9 +857,15 @@ impl LoadCatalog {
         } = self;
         let files = &*files;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
+        let is_compute_peer = cluster.as_ref().is_some_and(|c| {
+            c.topology == super::protobuf::wire::ClusterTopology::TopologyHubSpoke && c.rank != 0
+        });
         let engram = if let Some(catalog) = tables.as_ref() {
             let mut groups: Vec<EmbeddingGroup> = Vec::new();
             for (local, core) in cores.iter().enumerate() {
+                if is_compute_peer {
+                    continue;
+                }
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));

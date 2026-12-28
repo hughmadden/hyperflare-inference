@@ -506,7 +506,7 @@ pub(super) fn describe_payload(
         .zip(cores)
         .map(|(body, rank_core)| {
             payload_rank_json(
-                &deployment.architecture,
+                &rank_core.architecture,
                 body,
                 rank_core,
                 locations,
