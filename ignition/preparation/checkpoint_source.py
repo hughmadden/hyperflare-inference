@@ -335,7 +335,8 @@ class SourceServer:
 class RemoteSource:
     """A scoped source directory containing real metadata and no tensor files."""
 
-    def __init__(self, connection, key, rank, identity, checkpoint, *, directory=None, on_created=None, fabric=None):
+    def __init__(self, connection, key, rank, identity, checkpoint, *, directory=None, on_created=None, fabric=None,
+                 local_mirror=None):
         self.channel, digest = authenticate(connection, key, rank=rank, identity=identity)
         admission, payload = self.channel.receive("catalog")
         if hashlib.sha256(payload).hexdigest() != digest:
@@ -369,6 +370,8 @@ class RemoteSource:
         self.snapshot = self.snapshot.resolve()
         self.headers = {}
         self.stats = dict(payload_bytes=0, metadata_bytes=0, requests=0)
+        self.local_stats = dict(payload_bytes=0, metadata_bytes=0, requests=0)
+        self._local_fds = {}
         self.control_stats = self.stats
         self.channels = None
         self.fabric_connections = []
@@ -392,6 +395,8 @@ class RemoteSource:
                     target = self.snapshot / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(content)
+            if local_mirror is not None:
+                self._attach_local_mirror(local_mirror)
             if admission.get("transport") is not None:
                 self._connect_fabric(fabric, admission["transport"], key, rank, identity, digest)
             self.channel.send("ready")
@@ -399,6 +404,47 @@ class RemoteSource:
         except BaseException:
             self.close()
             raise
+
+    def _attach_local_mirror(self, local_mirror):
+        """Pin verified local checkpoint shards matching exact size and header SHA-256."""
+        root = Path(local_mirror).expanduser().resolve()
+        if not root.is_dir():
+            return
+        for name, entry in self.files.items():
+            if entry["header_bytes"] is None:
+                continue
+            candidate = (root / name).resolve()
+            if not candidate.is_relative_to(root) or not candidate.is_file():
+                continue
+            descriptor = None
+            try:
+                descriptor = os.open(candidate, os.O_RDONLY | os.O_CLOEXEC)
+                held = HeldFile(candidate, descriptor, file_identity(descriptor), name)
+                if held.identity[2] != entry["bytes"]:
+                    os.close(descriptor)
+                    descriptor = None
+                    continue
+                header_len = entry["header_bytes"]
+                digest = hashlib.sha256()
+                for offset in range(0, header_len, BLOCK_BYTES):
+                    chunk_len = min(BLOCK_BYTES, header_len - offset)
+                    data = os.pread(descriptor, chunk_len, offset)
+                    if len(data) != chunk_len:
+                        digest = None
+                        break
+                    digest.update(data)
+                release_read_pages(descriptor, 0, header_len)
+                if digest is None or digest.hexdigest() != entry["sha256"]:
+                    os.close(descriptor)
+                    descriptor = None
+                    continue
+                os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_RANDOM)
+                held.validate()
+                self._local_fds[name] = held
+                descriptor = None
+            except (OSError, RuntimeError, ValueError):
+                if descriptor is not None:
+                    os.close(descriptor)
 
     def _connect_fabric(self, fabric, transport, key, rank, identity, digest):
         streams = transport["streams"]
@@ -439,8 +485,28 @@ class RemoteSource:
     def read(self, name, offset, width, rows=1, stride=0):
         if self.finished:
             raise RuntimeError("checkpoint reader has already drained")
-        entry = self.files[relative_name(name)]
-        row_extent(entry["bytes"], offset, width, rows, stride)
+        rel = relative_name(name)
+        entry = self.files[rel]
+        extent = row_extent(entry["bytes"], offset, width, rows, stride)
+        held = self._local_fds.get(rel)
+        if held is not None:
+            started = time.monotonic()
+            held.validate()
+            raw = os.pread(held.descriptor, extent, offset)
+            if len(raw) != extent:
+                raise ConnectionError("local checkpoint mirror read was truncated")
+            held.validate()
+            data = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
+            release_read_pages(held.descriptor, offset, extent)
+            field = ("payload_bytes" if entry["header_bytes"] is not None and offset >= entry["header_bytes"]
+                     else "metadata_bytes")
+            with self.stats_lock:
+                self.local_stats[field] += len(data)
+                self.local_stats["requests"] += 1
+                if field == "payload_bytes":
+                    self.read_started = started if self.read_started is None else min(self.read_started, started)
+                    self.read_finished = time.monotonic()
+            return data
         channel, stats = self.channels.get() if self.channels is not None else (self.channel, self.control_stats)
         started = time.monotonic()
         try:
@@ -484,8 +550,17 @@ class RemoteSource:
 
     def report(self):
         seconds = 0 if self.read_started is None else self.read_finished - self.read_started
-        return dict(self.stats, transport="fabric-tcp" if self.channels is not None else "rendezvous-tcp",
-                    streams=self.streams, payload_seconds=seconds,
+        total_payload = self.stats["payload_bytes"] + self.local_stats["payload_bytes"]
+        transport = "fabric-tcp" if self.channels is not None else "rendezvous-tcp"
+        if self._local_fds:
+            if self.local_stats["payload_bytes"] and not self.stats["payload_bytes"]:
+                transport = "local-mirror"
+            elif self.local_stats["payload_bytes"]:
+                transport = f"{transport}+local-mirror"
+            return dict(self.stats, local_mirror=dict(self.local_stats), local_shards=len(self._local_fds),
+                        transport=transport, streams=self.streams, payload_seconds=seconds,
+                        payload_gbps=total_payload * 8 / seconds / 1e9 if seconds else 0)
+        return dict(self.stats, transport=transport, streams=self.streams, payload_seconds=seconds,
                     payload_gbps=self.stats["payload_bytes"] * 8 / seconds / 1e9 if seconds else 0)
 
     def abort_reads(self):
@@ -499,6 +574,17 @@ class RemoteSource:
                 pass
 
     def close(self):
+        for held in getattr(self, "_local_fds", {}).values():
+            try:
+                release_read_pages(held.descriptor)
+            except OSError:
+                pass
+            try:
+                os.close(held.descriptor)
+            except OSError:
+                pass
+        if hasattr(self, "_local_fds"):
+            self._local_fds.clear()
         while getattr(self, "fabric_connections", []):
             self.fabric_connections.pop().close()
         self.temporary.cleanup()

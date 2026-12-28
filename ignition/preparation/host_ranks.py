@@ -1784,9 +1784,11 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             raise RuntimeError(f"rank zero sent {command!r} before its checkpoint")
         checkpoint_ref = SimpleNamespace(repository=command["repository"], revision=command["revision"])
         control_sock = control.sock if isinstance(control, AuthChannel) else control
+        _local_mirror = os.environ.get("FLARE_CHECKPOINT_LOCAL_DIR") or None
         source = RemoteSource(control_sock, token(checkpoint_token_file), rank,
                               source_identity() if identity is None else identity, checkpoint_ref,
-                              directory=export_staging, on_created=owned_sources.append, fabric=fabric)
+                              directory=export_staging, on_created=owned_sources.append, fabric=fabric,
+                              **({"local_mirror": _local_mirror} if _local_mirror else {}))
         source_scope = source.activate()
         snapshot = source_scope.__enter__()
         assignment = receive_assignment(control)
