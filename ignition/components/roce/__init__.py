@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Helios ABI-15 RoCE collectives backed by ``flare_heliopause.RoceProxy``."""
+"""Helios ABI-15/16 RoCE collectives backed by ``flare_heliopause.RoceProxy``."""
 
 from __future__ import annotations
 
@@ -22,7 +22,9 @@ if TYPE_CHECKING:
         RoceConfig,
         RoceHubSpokeConfig,
         RoceHubSpokeQuery,
+        RoceHubSpokeRuntime,
         RoceQuery,
+        WIRE_DTYPES,
         default_gid_index,
         discover_hcas,
         is_supported,
@@ -44,7 +46,9 @@ __all__ = [
     "RoceConfig",
     "RoceHubSpokeConfig",
     "RoceHubSpokeQuery",
+    "RoceHubSpokeRuntime",
     "RoceQuery",
+    "WIRE_DTYPES",
     "plan",
     "plan_hub_spoke",
     "query_from_runtime",

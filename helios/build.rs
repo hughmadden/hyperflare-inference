@@ -94,6 +94,10 @@ fn main() {
             .field_attribute(".flare.runtime.ExecutionGraph.copy_proposals", "#[serde(default)]")
             .field_attribute(".flare.runtime.Execution.grammar_delivery", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputReadback.rank_zero_only", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Cluster.topology", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Cluster.peer_group_size", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Cluster.rank_roles", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Engram.owner_ranks", "#[serde(default)]")
             .field_attribute(
                 ".flare.runtime.VisionCapacity.patch_features",
                 "#[serde(default)]",
@@ -107,6 +111,8 @@ fn main() {
             .protoc_arg("--experimental_allow_proto3_optional")
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
             .field_attribute(".flare.core.DeploymentBody.preparation", "#[serde(default)]")
+            .field_attribute(".flare.core.DeploymentBody.rank_architectures", "#[serde(default)]")
+            .field_attribute(".flare.core.Engram.owner_ranks", "#[serde(default)]")
             .field_attribute(".flare.core.RankBody.strided_initializers", "#[serde(default)]")
             .field_attribute(".flare.core.PayloadLocation.external_repository_id", "#[serde(default)]")
             .field_attribute(".flare.core.LocationSet.external_repositories", "#[serde(default)]")

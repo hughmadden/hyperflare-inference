@@ -772,7 +772,18 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             if isinstance(options, Mapping) and options.get("deployment_id")
             else getattr(prepared, "deployment_id", None)
         ),
-        core_data=None if bundle_only or prepared.core_data is None else prepared.core_data.export_metadata(),
+        core_data=(
+            None
+            if bundle_only or prepared.core_data is None
+            else (
+                {
+                    **prepared.core_data.export_metadata(),
+                    "owner_ranks": [int(r) for r in prepared.engram_owner_ranks],
+                }
+                if getattr(prepared, "engram_owner_ranks", None)
+                else prepared.core_data.export_metadata()
+            )
+        ),
         rebuild_weights=None if getattr(prepared, "rebuild_weights", None) is None else
             rebuild_weights_metadata(prepared.rebuild_weights),
         weight_payload=weight_payload_request(getattr(prepared, "rebuild_weights", None)),

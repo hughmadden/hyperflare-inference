@@ -1396,6 +1396,24 @@ class HostRankGroup:
                 # The stage retains the received and local cache-object leases, so
                 # `combine` still sees them after peer processes exit.
                 if cluster_topology is None and peer_group_size is None and rank_roles is None:
+                    meta = getattr(self.model, "cluster_metadata", None)
+                    if isinstance(meta, dict) and meta.get("topology") in (2, "TOPOLOGY_HUB_SPOKE"):
+                        cluster_topology = 2
+                        peer_group_size = int(meta.get("peer_group_size", self.rendezvous.world - 1))
+                        raw_roles = meta.get("rank_roles", ())
+                        role_map = {
+                            "RANK_ROLE_UNSPECIFIED": 0,
+                            "RANK_ROLE_COORDINATOR": 1,
+                            "RANK_ROLE_COMPUTE_PEER": 2,
+                        }
+                        if raw_roles:
+                            rank_roles = [
+                                int(role_map[r] if isinstance(r, str) else r)
+                                for r in raw_roles
+                            ]
+                        else:
+                            rank_roles = [1, *(2 for _ in range(self.rendezvous.world - 1))]
+                if cluster_topology is None and peer_group_size is None and rank_roles is None:
                     cluster_spec = (self.rendezvous.world, export_id)
                 else:
                     cluster_spec = {"world": self.rendezvous.world, "export_id": export_id}

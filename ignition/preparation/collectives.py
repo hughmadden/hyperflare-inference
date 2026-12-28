@@ -196,6 +196,7 @@ def create_hub_spoke_roce_runtime(
     import flare_heliopause
     import torch
     from ignition.cli import environment
+    from ignition.components.roce._proxy import Proxy
     from ignition.components.roce.roce_hub_spoke import RoceHubSpokeRuntime
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, hidden_size)):
@@ -222,20 +223,24 @@ def create_hub_spoke_roce_runtime(
             raise RuntimeError(
                 "[roce] devices requires a flare_heliopause build whose roce_devices selects devices"
             )
-        gid_kwargs = {"gid_index": flare_heliopause.roce_gid_index()}
+        gid_val = flare_heliopause.roce_gid_index()
+        gid_kwargs = {"gid_index": gid_val}
     else:
         devices = roce_devices(list(selected)) if selected else roce_devices()
-        if "gid_indices" in parameters or accepts_var_kwargs:
-            gid_kwargs = {
-                "hca_names": [name for name, _ in devices],
-                "gid_indices": [gid for _, gid in devices],
-            }
+        hcas = [name for name, _ in devices]
+        gids = [gid for _, gid in devices]
+        if "gid_indices" in parameters:
+            gid_kwargs = {"hca_names": hcas, "gid_indices": gids}
+        elif "gid_index" in parameters or accepts_var_kwargs:
+            gid_kwargs = {"gid_index": gids if gids else flare_heliopause.roce_gid_index()}
+            if hcas and ("hca_names" in parameters or accepts_var_kwargs):
+                gid_kwargs["hca_names"] = hcas
         else:
-            distinct = sorted({gid for _, gid in devices})
+            distinct = sorted(set(gids))
             if len(distinct) > 1:
                 raise RuntimeError(
                     f"host RoCE devices use distinct GID indices {distinct} ({devices}); "
-                    "RoceHubSpokeRuntime must support per-HCA gid_indices"
+                    "RoceHubSpokeRuntime must support per-HCA gid_index/gid_indices"
                 )
             gid_kwargs = {"gid_index": distinct[0] if distinct else flare_heliopause.roce_gid_index()}
             if selected:
@@ -243,23 +248,28 @@ def create_hub_spoke_roce_runtime(
                     raise RuntimeError(
                         "[roce] devices requires a RoceHubSpokeRuntime that accepts hca_names"
                     )
-                gid_kwargs["hca_names"] = [name for name, _ in devices]
+                gid_kwargs["hca_names"] = hcas
 
     kwargs: dict[str, object] = {
-        "exchange_group": group,
         "device": device,
         "region_allocator": region,
         "traffic_class": traffic_class,
         **gid_kwargs,
         **extra_kwargs,
     }
+    if "group" in parameters:
+        kwargs["group"] = group
+    else:
+        kwargs["exchange_group"] = group
+    if ("proxy_factory" in parameters or accepts_var_kwargs) and "proxy_factory" not in kwargs:
+        kwargs["proxy_factory"] = Proxy
     if "star" in parameters or accepts_var_kwargs:
         kwargs["star"] = True
     if "hub_rank" in parameters or accepts_var_kwargs:
         kwargs["hub_rank"] = hub_rank
     if "slot_bytes" in parameters:
         kwargs["slot_bytes"] = nbytes
-    if "max_size" in parameters or (accepts_var_kwargs and "slot_bytes" not in kwargs):
+    if "max_size" in parameters:
         kwargs.setdefault("max_size", nbytes)
     if "max_tokens" in parameters:
         kwargs["max_tokens"] = max_tokens
@@ -269,7 +279,7 @@ def create_hub_spoke_roce_runtime(
         kwargs["dtype"] = dtype
 
     runtime = RoceHubSpokeRuntime(**kwargs)
-    if core_storage is not None:
+    if core_storage is not None and runtime not in core_storage.transports:
         core_storage.transports.append(runtime)
     return runtime
 

@@ -502,6 +502,7 @@ fn execution_manifest_with_grammar_mode(
         Err(error) => return Err(error),
     };
     Ok(ExecutionManifest {
+        cluster: None,
         collectives: None,
         async_transfers: None,
         engram: crate::embedding_tables::binding(value)?,
