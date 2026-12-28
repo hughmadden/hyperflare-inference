@@ -745,6 +745,21 @@ impl ExecutionManifest {
         }
     }
 
+    /// Whether this rank is a hub-and-spoke (`TOPOLOGY_HUB_SPOKE`) compute peer (`rank != 0`).
+    pub(crate) fn is_hub_spoke_compute_peer(&self) -> bool {
+        #[cfg(feature = "runtime-core")]
+        {
+            self.cluster.as_ref().is_some_and(|c| {
+                c.topology == crate::runtime_core::wire::ClusterTopology::TopologyHubSpoke
+                    && c.rank != 0
+            })
+        }
+        #[cfg(not(feature = "runtime-core"))]
+        {
+            false
+        }
+    }
+
     /// Whether `(graph_index, buffer_name)` is a device-resident NVENC video output
     /// that bypasses pinned-host `output_readback` staging.
     pub fn is_video_output(&self, graph_index: usize, buffer_name: &str) -> bool {

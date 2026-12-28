@@ -4160,7 +4160,7 @@ fn validate_uploads_indexed<'uploads, 'bytes, 'storage>(
         .graphs
         .get(graph_index)
         .ok_or_else(|| Error::execution(ExecutionError::Upload, "graph index out of range"))?;
-    if graph.kind == GraphKind::ScoredPrefill {
+    if graph.kind == GraphKind::ScoredPrefill && !manifest.is_hub_spoke_compute_peer() {
         let bytes = uploads.iter().filter(|upload| upload.buffer == "prompt_target_tokens")
             .map(|upload| upload.offset.saturating_add(upload.bytes.len())).max().unwrap_or(0);
         if bytes == 0 || bytes % 4 != 0 || bytes / 4 > graph.token_capacity {
@@ -4269,7 +4269,10 @@ fn validate_uploads_indexed<'uploads, 'bytes, 'storage>(
         0
     };
     let mut logprob_token_ids = Vec::new();
-    if graph.kind.samples() && manifest.logprob_token_id_capacity() != 0 {
+    if !manifest.is_hub_spoke_compute_peer()
+        && graph.kind.samples()
+        && manifest.logprob_token_id_capacity() != 0
+    {
         let capacity = manifest.request_capacity();
         if !uploads.iter().any(|u| {
             u.buffer == "logprob_requested" && u.offset == 0 && u.bytes.len() == capacity * 4
