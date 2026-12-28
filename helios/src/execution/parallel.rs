@@ -2023,8 +2023,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
                     protocol::agree_output_digests(&root_digests, &peer_digests[index])
                         .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+                    root.timing.merge_rank(index + 1, completion.timing)?;
+                } else {
+                    root.timing.gpu_ns[index + 1] = completion.timing.gpu_ns[0];
                 }
-                root.timing.merge_rank(index + 1, completion.timing)?;
             }
         }
         root.timing.queued = frame.queued;
