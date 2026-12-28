@@ -1926,6 +1926,8 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
@@ -2442,6 +2444,8 @@ mod tests {
         denoise_bindings.push(InputBinding { buffer_name: "cfg_scale".into(), host_offset: 1060, nbytes: 4 });
 
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,

@@ -265,6 +265,8 @@ impl NativeResources {
             ))
         });
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             tuning_graphs,
             persistent_workers,
             collectives: None,

@@ -427,6 +427,8 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         })
         .collect();
     ExecutionManifest {
+        #[cfg(feature = "runtime-core")]
+        cluster: None,
         completion_token_capacity: config.completion_token_capacity,
         tuning_graphs: vec![],
         persistent_workers: vec![],

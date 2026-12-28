@@ -664,6 +664,8 @@ impl SharedHostKvBacking {
 
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
+    #[cfg(feature = "runtime-core")]
+    pub cluster: Option<crate::runtime_core::ClusterRank>,
     pub engram: Option<crate::engram::Binding>,
     /// Optional asynchronous mid-graph grammar delivery binding for this rank.
     pub grammar_delivery: Option<crate::grammar_delivery::Binding>,
@@ -729,6 +731,20 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// Whether this rank belongs to a hub-and-spoke (`TOPOLOGY_HUB_SPOKE`) cluster deployment.
+    pub(crate) fn is_hub_spoke(&self) -> bool {
+        #[cfg(feature = "runtime-core")]
+        {
+            self.cluster.as_ref().is_some_and(|c| {
+                c.topology == crate::runtime_core::wire::ClusterTopology::TopologyHubSpoke
+            })
+        }
+        #[cfg(not(feature = "runtime-core"))]
+        {
+            false
+        }
+    }
+
     /// Whether `(graph_index, buffer_name)` is a device-resident NVENC video output
     /// that bypasses pinned-host `output_readback` staging.
     pub fn is_video_output(&self, graph_index: usize, buffer_name: &str) -> bool {

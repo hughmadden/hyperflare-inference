@@ -114,7 +114,10 @@ def combine(path, ranks, peer_memory, *, publisher=None,
     from types import SimpleNamespace
     options = _options(path)
     if cluster is not None:
-        cluster = dict(world=cluster[0], export_id=cluster[1])
+        if isinstance(cluster, dict):
+            cluster = dict(cluster)
+        else:
+            cluster = dict(world=cluster[0], export_id=cluster[1])
     sources = [str(rank) for rank in ranks]
     peers = json.dumps(peer_memory)
     publisher_request = None if publisher is None else json.dumps(publisher.native_request)

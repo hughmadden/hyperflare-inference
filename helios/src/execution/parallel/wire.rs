@@ -562,7 +562,7 @@ pub(super) fn decode_kv_migration_outcome(
     }
 }
 
-fn string(bytes: &mut Vec<u8>, value: &str) {
+pub(super) fn string(bytes: &mut Vec<u8>, value: &str) {
     number(bytes, value.len());
     bytes.extend_from_slice(value.as_bytes());
 }
@@ -972,13 +972,46 @@ pub(super) fn receive_prepare_with_grammar(
     Ok((fence, graph, req_empty, blocks, grammar_dma_rows, owned))
 }
 
+/// Encode a zero-upload hub-and-spoke `PREPARE` frame carrying only `(peer_fence, peer_graph,
+/// step_flags, count=0)`. Compute peers have no input upload buffers, grammar delivery, or
+/// step sidebands.
+pub(super) fn prepare_hub_spoke_into(
+    packet: &mut Vec<u8>,
+    fence: Fence,
+    peer_graph: usize,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    mut send: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    packet.clear();
+    packet.reserve(32);
+    let flags = (usize::from(requires_empty_queue) << 1) | usize::from(blocks_following);
+    for value in [fence.0 as usize, peer_graph, flags, 0] {
+        number(packet, value);
+    }
+    send(PREPARE, packet)?;
+    packet.clear();
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn receive_prepare_with_grammar_and_sideband(
+    channel: &mut Channel,
+    manifest: &ExecutionManifest,
+    tag: u8,
+    bytes: Vec<u8>,
+) -> Result<(Fence, usize, bool, bool, usize, Vec<OwnedUpload>, StepSideband)> {
+    receive_prepare_with_mode(channel, manifest, tag, bytes, true)
+}
+
+pub(super) fn receive_prepare_with_mode(
     channel: &mut Channel,
     manifest: &ExecutionManifest,
     mut tag: u8,
     mut bytes: Vec<u8>,
+    allow_grammar: bool,
 ) -> Result<(Fence, usize, bool, bool, usize, Vec<OwnedUpload>, StepSideband)> {
-    let has_grammar = manifest.grammar_delivery.is_some();
+    let has_grammar = allow_grammar && manifest.grammar_delivery.is_some();
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
     let mut owned: Vec<OwnedUpload> = Vec::new();
@@ -1147,6 +1180,30 @@ pub(super) fn completion(value: &FrameCompletion) -> Vec<u8> {
     let mut bytes = Vec::new();
     completion_into(value, &mut bytes);
     bytes
+}
+
+/// Encode a hub-and-spoke compute-peer `COMPLETE` packet with timing metadata only:
+/// zero proposal confidence, zero speculative survival, zero completion record bytes,
+/// and zero output digests.
+pub(super) fn completion_hub_spoke_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {
+    bytes.clear();
+    number(bytes, value.fence.0 as usize);
+    number(bytes, value.graph_index);
+    number(bytes, usize::from(value.timing.gpu_ns[0].is_some()));
+    number(bytes, value.timing.gpu_ns[0].unwrap_or(0) as usize);
+    number(bytes, value.timing.wall_ns as usize);
+    number(bytes, usize::from(value.timing.queued));
+    number(bytes, usize::from(value.timing.grammar_wait_ns.is_some()));
+    number(bytes, value.timing.grammar_wait_ns.unwrap_or(0) as usize);
+    number(bytes, value.timing.readiness.map_or(0, |samples| samples.len));
+    if let Some(samples) = value.timing.readiness {
+        for pair in &samples.intervals[..samples.len] {
+            number(bytes, pair[0] as usize);
+            number(bytes, pair[1] as usize);
+        }
+    }
+    number(bytes, 0);
+    number(bytes, 0);
 }
 
 pub(super) fn completion_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {

@@ -1314,7 +1314,8 @@ class HostRankGroup:
         return self.model.manifest()
 
     def export(self, path, *, options, export_id, images, storage, publisher, progress=None,
-               form='directory', staging=None):
+               form='directory', staging=None, cluster_topology=None,
+               peer_group_size=None, rank_roles=None):
         """Combine rank manifests, receiving only content absent from the coordinator cache."""
         import flare_heliopause
         from ignition.progress import phase
@@ -1394,8 +1395,24 @@ class HostRankGroup:
                     self.close()
                 # The stage retains the received and local cache-object leases, so
                 # `combine` still sees them after peer processes exit.
+                if cluster_topology is None and peer_group_size is None and rank_roles is None:
+                    cluster_spec = (self.rendezvous.world, export_id)
+                else:
+                    cluster_spec = {"world": self.rendezvous.world, "export_id": export_id}
+                    if cluster_topology is not None:
+                        cluster_spec["topology"] = int(cluster_topology)
+                    if peer_group_size is not None:
+                        cluster_spec["peer_group_size"] = int(peer_group_size)
+                    elif cluster_topology == 2:
+                        cluster_spec["peer_group_size"] = self.rendezvous.world - 1
+                    if rank_roles is not None:
+                        cluster_spec["rank_roles"] = [int(r) for r in rank_roles]
+                    elif cluster_topology == 2:
+                        cluster_spec["rank_roles"] = [
+                            1, *(2 for _ in range(self.rendezvous.world - 1))
+                        ]
                 result = combine(None if cache_only else path, roots, [], publisher=publisher,
-                                 cluster=(self.rendezvous.world, export_id), form=form,
+                                 cluster=cluster_spec, form=form,
                                  cache_only=cache_only)
             print_inventory(inventories, console=getattr(progress, "console", None))
         finally:

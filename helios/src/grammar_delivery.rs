@@ -4315,6 +4315,8 @@ mod cuda_tests {
             event: ready_event as usize,
         };
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             abi_version: 6,
             completion_token_capacity: commit_cap,
             context: ctx_usize,
@@ -4736,6 +4738,8 @@ mod cuda_tests {
             }
 
             let manifest = ExecutionManifest {
+                #[cfg(feature = "runtime-core")]
+                cluster: None,
                 abi_version: 6,
                 completion_token_capacity: commit_cap,
                 context: context as usize,

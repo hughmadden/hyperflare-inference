@@ -5732,6 +5732,8 @@ mod confidence_tests {
 
         let input_frame_bytes = 64 + PIXEL_BYTES;
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             abi_version: ABI_VERSION,
             completion_token_capacity: DEFAULT_COMPLETION_TOKEN_CAPACITY,
             context: context as usize,
@@ -6165,6 +6167,8 @@ mod confidence_tests {
         let input_frame_bytes = audio_host_offset + AUDIO_BYTES;
 
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             abi_version: ABI_VERSION,
             completion_token_capacity: DEFAULT_COMPLETION_TOKEN_CAPACITY,
             context: context as usize,

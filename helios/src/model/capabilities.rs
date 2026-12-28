@@ -534,6 +534,8 @@ mod tests {
         }
         let rgb_bytes = 16 * 16 * 3;
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,
             context: 1,

@@ -331,8 +331,15 @@ impl RankExecutor {
                     .map(|executor| RankExecutorInner::Threaded(Box::new(executor)))?
             }
             Some(RankPeers::Processes(peers)) => {
-                unsafe { TensorParallelExecutor::new(manifest, peers) }
-                    .map(|executor| RankExecutorInner::Parallel(Box::new(executor)))?
+                let hub_spoke = manifest.is_hub_spoke();
+                unsafe {
+                    if hub_spoke {
+                        TensorParallelExecutor::new_hub_spoke(manifest, peers)
+                    } else {
+                        TensorParallelExecutor::new(manifest, peers)
+                    }
+                }
+                .map(|executor| RankExecutorInner::Parallel(Box::new(executor)))?
             }
             None => unsafe { GraphExecutor::new(manifest) }
                 .map(|executor| RankExecutorInner::Local(Box::new(executor)))?,

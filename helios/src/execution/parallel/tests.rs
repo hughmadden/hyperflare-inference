@@ -771,7 +771,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let mut manifest = crate::execution::tests::manifest();
     manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
     let frame = |sequence| Pending {
-        fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false,
+        fence: Fence(sequence), graph: 0, coord_local: false, peer_fence: None, requires_empty_queue: false, blocks_following: false,
         grammar_dma_rows: 0, grammar_masks_sent: true, uploads: Vec::new(),
         sideband: StepSideband::default(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
@@ -1477,6 +1477,8 @@ mod coordinator_tests {
             timeout: Duration::from_secs(5),
             last_poll: None,
             hub_spoke: false,
+            peer_graph_map: Vec::new(),
+            next_peer_fence: 1,
         }
     }
 
@@ -6544,6 +6546,7 @@ mod handoff_perf_tests {
             &mut grammar_scratch,
             &wd,
             Duration::from_secs(2),
+            false,
         )
         .unwrap();
         sender.join().unwrap();
@@ -6572,6 +6575,7 @@ mod handoff_perf_tests {
             &mut grammar_scratch,
             &wd,
             Duration::from_millis(50),
+            false,
         );
         // Peer controller was cancelled when channel EOF was observed.
         assert!(peer_controller.is_cancelled());
@@ -6860,6 +6864,235 @@ mod handoff_perf_tests {
         assert!(coord.close().drained);
         assert!(h1.join().unwrap().drained);
         assert!(h2.join().unwrap().drained);
+    }
+
+    #[test]
+    fn hub_spoke_coord_local_bypass_graph_remapping_and_peer_disagreement() {
+        use std::sync::Mutex;
+
+        struct MappingStub {
+            manifest: ExecutionManifest,
+            submitted: Arc<Mutex<Vec<(Fence, usize, usize)>>>,
+            in_flight: VecDeque<(Fence, usize)>,
+            next_fence: u64,
+        }
+        impl MappingStub {
+            fn new(
+                manifest: ExecutionManifest,
+                submitted: Arc<Mutex<Vec<(Fence, usize, usize)>>>,
+            ) -> Self {
+                Self {
+                    manifest,
+                    submitted,
+                    in_flight: VecDeque::new(),
+                    next_fence: 1,
+                }
+            }
+        }
+        impl ParallelRankEngine for MappingStub {
+            fn manifest(&self) -> &ExecutionManifest {
+                &self.manifest
+            }
+            fn outstanding(&self) -> usize {
+                self.in_flight.len()
+            }
+            fn park(&self) -> bool {
+                false
+            }
+            fn can_submit(&self, _grammar: bool) -> bool {
+                true
+            }
+            fn can_submit_step(
+                &self,
+                _graph: usize,
+                _requires_empty_queue: bool,
+                _blocks_following: bool,
+            ) -> bool {
+                true
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                Ok(Fence(self.next_fence))
+            }
+            fn validate_submission_step(
+                &mut self,
+                _graph: usize,
+                _uploads: &[Upload<'_>],
+                _requires_empty_queue: bool,
+                _blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                Ok(Some(Fence(self.next_fence)))
+            }
+            fn submit_step(
+                &mut self,
+                graph: usize,
+                uploads: &[Upload<'_>],
+                _requires_empty_queue: bool,
+                _blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                let fence = Fence(self.next_fence);
+                self.next_fence += 1;
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push((fence, graph, uploads.len()));
+                self.in_flight.push_back((fence, graph));
+                Ok(Some(fence))
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                let Some((fence, graph)) = self.in_flight.pop_front() else {
+                    return Ok(None);
+                };
+                let mut done = completed(1);
+                done.fence = fence;
+                done.graph_index = graph;
+                Ok(Some(done))
+            }
+            fn close(&mut self) -> Shutdown {
+                Shutdown {
+                    drained: true,
+                    error: None,
+                }
+            }
+            fn abandon(&mut self, error: Error) -> Shutdown {
+                Shutdown {
+                    drained: false,
+                    error: Some(error),
+                }
+            }
+        }
+
+        let make_named_manifest = |names: &[&str]| {
+            let mut m = crate::execution::tests::manifest();
+            let template = m.graphs[0].clone();
+            m.graphs.clear();
+            for (idx, name) in names.iter().enumerate() {
+                let mut g = template.clone();
+                g.name = (*name).to_owned();
+                g.handle = 0x10_0000 + idx;
+                g.kind = if *name == "init" {
+                    crate::execution::GraphKind::Init
+                } else {
+                    crate::execution::GraphKind::Decode
+                };
+                m.graphs.push(g);
+            }
+            m.validate().unwrap();
+            m
+        };
+
+        // Coordinator has [init, vision, decode] (indices 0, 1, 2).
+        // Peers have [decode] (index 0) — so init/vision bypass peers and decode remaps 2 -> 0.
+        let coord_m = make_named_manifest(&["init", "vision", "decode"]);
+        let peer1_m = make_named_manifest(&["decode"]);
+        let peer2_m = make_named_manifest(&["decode"]);
+        let c_sub = Arc::new(Mutex::new(Vec::new()));
+        let p1_sub = Arc::new(Mutex::new(Vec::new()));
+        let p2_sub = Arc::new(Mutex::new(Vec::new()));
+        let (r1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (r2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let c_sub_clone = Arc::clone(&c_sub);
+        let p1_sub_clone = Arc::clone(&p1_sub);
+        let p2_sub_clone = Arc::clone(&p2_sub);
+        let h1 = std::thread::spawn(move || {
+            serve_hub_spoke_rank_with(
+                sock1,
+                1,
+                3,
+                crate::offload::PeerGraphLeases::default(),
+                MappingStub::new(peer1_m, p1_sub_clone),
+            )
+        });
+        let h2 = std::thread::spawn(move || {
+            serve_hub_spoke_rank_with(
+                sock2,
+                2,
+                3,
+                crate::offload::PeerGraphLeases::default(),
+                MappingStub::new(peer2_m, p2_sub_clone),
+            )
+        });
+        let mut coord = ParallelCoordinator::new_with_mode(
+            coord_m,
+            vec![r1, r2],
+            true,
+            |m| Ok(MappingStub::new(m, c_sub_clone)),
+        )
+        .unwrap();
+
+        let wait_done = |coord: &mut ParallelCoordinator<MappingStub>, fence: Fence| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(done) = coord.poll().unwrap() {
+                    assert_eq!(done.fence, fence);
+                    return done;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for fence {fence:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Submit coord-local `init` (graph 0) and `vision` (graph 1): zero peer traffic!
+        assert_eq!(coord.submit_step(0, &[], true, true).unwrap(), Some(Fence(1)));
+        wait_done(&mut coord, Fence(1));
+        assert_eq!(coord.submit_step(1, &[], true, true).unwrap(), Some(Fence(2)));
+        wait_done(&mut coord, Fence(2));
+        assert!(p1_sub.lock().unwrap().is_empty());
+        assert!(p2_sub.lock().unwrap().is_empty());
+
+        // Submit remote `decode` (coord graph 2 -> peer graph 0, coord fence 3 -> peer fence 1)
+        // with a coordinator upload; peers must receive 0 uploads and return 0-byte completions.
+        let dummy = [1u8; 16];
+        let uploads = [Upload {
+            buffer: "ids",
+            offset: 0,
+            bytes: &dummy,
+        }];
+        assert_eq!(coord.submit_step(2, &uploads, false, false).unwrap(), Some(Fence(3)));
+        wait_done(&mut coord, Fence(3));
+        assert_eq!(*c_sub.lock().unwrap(), vec![(Fence(1), 0, 0), (Fence(2), 1, 0), (Fence(3), 2, 1)]);
+        assert_eq!(*p1_sub.lock().unwrap(), vec![(Fence(1), 0, 0)]);
+        assert_eq!(*p2_sub.lock().unwrap(), vec![(Fence(1), 0, 0)]);
+
+        assert!(coord.close().drained);
+        assert!(h1.join().unwrap().drained);
+        assert!(h2.join().unwrap().drained);
+
+        // Peer disagreement on whether `vision` is remote vs coord-local must fail closed.
+        let bad_coord = make_named_manifest(&["vision", "decode"]);
+        let bad_p1 = make_named_manifest(&["vision", "decode"]);
+        let bad_p2 = make_named_manifest(&["decode"]);
+        let (br1, bs1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (br2, bs2) = crate::execution::rank_stream::test_pair().unwrap();
+        let bh1 = std::thread::spawn(move || {
+            serve_hub_spoke_rank_with(
+                bs1,
+                1,
+                3,
+                crate::offload::PeerGraphLeases::default(),
+                MappingStub::new(bad_p1, Arc::new(Mutex::new(Vec::new()))),
+            )
+        });
+        let bh2 = std::thread::spawn(move || {
+            serve_hub_spoke_rank_with(
+                bs2,
+                2,
+                3,
+                crate::offload::PeerGraphLeases::default(),
+                MappingStub::new(bad_p2, Arc::new(Mutex::new(Vec::new()))),
+            )
+        });
+        let err = match ParallelCoordinator::new_with_mode(
+            bad_coord,
+            vec![br1, br2],
+            true,
+            |m| Ok(MappingStub::new(m, Arc::new(Mutex::new(Vec::new())))),
+        ) {
+            Ok(_) => panic!("peer disagreement on graph table must fail closed"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("disagree"), "unexpected error: {err}");
+        let _ = bh1.join();
+        let _ = bh2.join();
     }
 
 }

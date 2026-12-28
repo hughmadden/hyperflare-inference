@@ -123,6 +123,8 @@ struct Peer {
 struct Pending {
     fence: Fence,
     graph: usize,
+    coord_local: bool,
+    peer_fence: Option<Fence>,
     requires_empty_queue: bool,
     blocks_following: bool,
     grammar_dma_rows: usize,
@@ -512,6 +514,25 @@ struct ParallelCoordinator<E: ParallelRankEngine> {
     /// True for asymmetric hub-and-spoke topologies where coordinator and compute peers
     /// intentionally expose different graph/output/cache layouts and tuning lists.
     hub_spoke: bool,
+    /// Maps `[peer_idx][coord_graph_idx] -> Option<peer_graph_idx>` for hub-and-spoke topologies.
+    peer_graph_map: Vec<Vec<Option<usize>>>,
+    /// Monotonic peer-side fence counter (advances only on remote hub-and-spoke graphs).
+    next_peer_fence: u64,
+}
+
+fn empty_peer_completion(fence: Fence, graph_index: usize) -> FrameCompletion {
+    FrameCompletion {
+        fence,
+        graph_index,
+        timing: super::ExecutionTiming::default(),
+        records: super::transport::CompletionRecords::from(Vec::new()),
+        logprobs: None,
+        prompt_logprobs: None,
+        proposal_confidence: None,
+        speculative_survival: None,
+        outputs: Vec::new(),
+        video_outputs: Vec::new(),
+    }
 }
 
 const TUNE_INDEPENDENT: usize = usize::MAX;
@@ -591,6 +612,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         wire::validate_completion_packet(&manifest)?;
         let expected = layout(&manifest);
         let mut peers = Vec::new();
+        let mut peer_graph_map: Vec<Vec<Option<usize>>> = Vec::new();
         for (index, socket) in sockets.into_iter().enumerate() {
             let mut channel = Channel::new(socket)?;
             let hello = channel.receive(HELLO)?;
@@ -604,6 +626,38 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 if reader.number()? != index + 1 || reader.number()? != world {
                     return Err(invalid("hub-and-spoke rank identity or world size differs"));
                 }
+                let peer_graph_count = reader.number()?;
+                if peer_graph_count > 65_536 {
+                    return Err(invalid("hub-and-spoke peer graph table exceeds limit"));
+                }
+                let mut peer_graphs =
+                    std::collections::HashMap::with_capacity(peer_graph_count);
+                for peer_graph_idx in 0..peer_graph_count {
+                    let name_len = reader.number()?;
+                    let name_bytes = reader.bytes(name_len)?;
+                    let name = std::str::from_utf8(name_bytes)
+                        .map_err(|_| invalid("hub-and-spoke peer graph name is not valid UTF-8"))?
+                        .to_owned();
+                    if peer_graphs.insert(name, peer_graph_idx).is_some() {
+                        return Err(invalid("hub-and-spoke peer declared duplicate graph name"));
+                    }
+                }
+                let mapping: Vec<Option<usize>> = manifest
+                    .graphs
+                    .iter()
+                    .map(|g| peer_graphs.get(&g.name).copied())
+                    .collect();
+                if let Some(first_mapping) = peer_graph_map.first() {
+                    for (coord_idx, g) in manifest.graphs.iter().enumerate() {
+                        if first_mapping[coord_idx].is_some() != mapping[coord_idx].is_some() {
+                            return Err(invalid(format!(
+                                "hub-and-spoke peers disagree on whether graph {:?} is remote or coordinator-local",
+                                g.name
+                            )));
+                        }
+                    }
+                }
+                peer_graph_map.push(mapping);
             } else if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
                 return Err(invalid(
                     "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs",
@@ -759,6 +813,8 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             timeout: TIMEOUT,
             last_poll: None,
             hub_spoke,
+            peer_graph_map,
+            next_peer_fence: 1,
         })
     }
 }
@@ -1058,8 +1114,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 let mut fd_count = 0usize;
                 for (index, peer) in self.peers.iter().enumerate() {
                     let waited_frame = self.pending.iter().any(|frame| {
-                        (!frame.committed && !frame.ready[index])
-                            || (frame.committed && frame.completions[index + 1].is_none())
+                        !frame.coord_local
+                            && ((!frame.committed && !frame.ready[index])
+                                || (frame.committed && frame.completions[index + 1].is_none()))
                     });
                     let waited_migration = self
                         .migration
@@ -1154,6 +1211,14 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         )
     }
 
+    fn is_coord_local_graph(&self, graph: usize) -> bool {
+        self.hub_spoke
+            && self
+                .peer_graph_map
+                .first()
+                .is_some_and(|m| m.get(graph).copied().flatten().is_none())
+    }
+
     fn submit_step_with_sideband(
         &mut self,
         graph: usize,
@@ -1220,23 +1285,141 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             0
         };
         let queued = !self.pending.is_empty();
-        let result = wire::prepare_with_grammar_and_sideband_into(
-            &mut self.prepare_buf,
-            self.local.manifest(),
-            fence,
-            graph,
-            requires_empty_queue,
-            blocks_following,
-            grammar_dma_rows,
-            uploads,
-            &sideband,
-            |tag, bytes| {
-                for peer in &mut self.peers {
-                    peer.channel.send(tag, bytes)?;
+        if self.is_coord_local_graph(graph) {
+            match self.local.submit_step_with_sideband(
+                graph,
+                uploads,
+                requires_empty_queue,
+                blocks_following,
+                &sideband.persistent_uploads,
+            ) {
+                Ok(Some(submitted)) if submitted == fence => {}
+                Ok(Some(_)) => {
+                    if graph_grammar_delivery
+                        && let Some(gd) = &self.local.manifest().grammar_delivery
+                    {
+                        gd.controller.clear_step_hint(fence.0);
+                    }
+                    let error = invalid("rank-zero coordinator-local submission fence changed");
+                    self.poison = Some(error.clone());
+                    return Err(error);
                 }
-                Ok(())
-            },
-        );
+                Ok(None) => {
+                    if graph_grammar_delivery
+                        && let Some(gd) = &self.local.manifest().grammar_delivery
+                    {
+                        gd.controller.clear_step_hint(fence.0);
+                    }
+                    return Ok(None);
+                }
+                Err(error) => {
+                    if graph_grammar_delivery
+                        && let Some(gd) = &self.local.manifest().grammar_delivery
+                    {
+                        gd.controller.clear_step_hint(fence.0);
+                    }
+                    if let Some(poison) = self.local.poison_error() {
+                        self.poison = Some(poison);
+                    }
+                    return Err(error);
+                }
+            }
+            if !queued {
+                self.last_poll = Some(Instant::now());
+            }
+            let mut completions = Vec::with_capacity(self.peers.len() + 1);
+            completions.push(None);
+            for _ in 0..self.peers.len() {
+                completions.push(Some(empty_peer_completion(fence, graph)));
+            }
+            self.pending.push_back(Pending {
+                fence,
+                graph,
+                coord_local: true,
+                peer_fence: None,
+                requires_empty_queue,
+                blocks_following,
+                grammar_dma_rows,
+                grammar_masks_sent: grammar_dma_rows == 0,
+                dispatched: Instant::now(),
+                committed: true,
+                queued,
+                uploads: Vec::new(),
+                sideband: StepSideband::default(),
+                ready: vec![true; self.peers.len()],
+                completions,
+                peer_output_digests: vec![Vec::new(); self.peers.len()],
+            });
+            #[cfg(unix)]
+            {
+                self.last_activity = Instant::now();
+            }
+            self.watchdog_state.record_progress();
+            wd_guard.keep_busy = true;
+            return Ok(Some(fence));
+        }
+        let peer_fence = if self.hub_spoke {
+            if self.next_peer_fence > i64::MAX as u64 {
+                if graph_grammar_delivery
+                    && let Some(gd) = &self.local.manifest().grammar_delivery
+                {
+                    gd.controller.clear_step_hint(fence.0);
+                }
+                return Err(Error::execution(
+                    crate::ExecutionError::Capacity,
+                    "hub-and-spoke peer submission sequence exhausted",
+                ));
+            }
+            Fence(self.next_peer_fence)
+        } else {
+            fence
+        };
+        let result = if self.hub_spoke {
+            let mut send_res = Ok(());
+            for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                let Some(peer_graph) = self.peer_graph_map[peer_idx]
+                    .get(graph)
+                    .copied()
+                    .flatten()
+                else {
+                    send_res = Err(invalid(format!(
+                        "hub-and-spoke peer {} lacks graph mapping for coordinator graph {graph}",
+                        peer_idx + 1
+                    )));
+                    break;
+                };
+                if let Err(err) = wire::prepare_hub_spoke_into(
+                    &mut self.prepare_buf,
+                    peer_fence,
+                    peer_graph,
+                    requires_empty_queue,
+                    blocks_following,
+                    |tag, bytes| peer.channel.send(tag, bytes),
+                ) {
+                    send_res = Err(err);
+                    break;
+                }
+            }
+            send_res
+        } else {
+            wire::prepare_with_grammar_and_sideband_into(
+                &mut self.prepare_buf,
+                self.local.manifest(),
+                fence,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                grammar_dma_rows,
+                uploads,
+                &sideband,
+                |tag, bytes| {
+                    for peer in &mut self.peers {
+                        peer.channel.send(tag, bytes)?;
+                    }
+                    Ok(())
+                },
+            )
+        };
         if let Err(error) = result {
             if graph_grammar_delivery
                 && let Some(gd) = &self.local.manifest().grammar_delivery
@@ -1246,12 +1429,17 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.poison = Some(error.clone());
             return Err(error);
         }
+        if self.hub_spoke {
+            self.next_peer_fence += 1;
+        }
         if !queued {
             self.last_poll = Some(Instant::now());
         }
         self.pending.push_back(Pending {
             fence,
             graph,
+            coord_local: false,
+            peer_fence: Some(peer_fence),
             requires_empty_queue,
             blocks_following,
             grammar_dma_rows,
@@ -1465,7 +1653,27 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 while let Some((tag, bytes)) = peer.channel.poll()? {
                     if tag == READY {
                         let (fence, graph) = read_identity(&bytes)?;
-                        ready_frame(&mut self.pending, index, fence, graph)?;
+                        if self.hub_spoke {
+                            let frame = self
+                                .pending
+                                .iter_mut()
+                                .find(|frame| !frame.coord_local && frame.peer_fence == Some(fence))
+                                .ok_or_else(|| {
+                                    invalid("unexpected hub-and-spoke rank readiness fence")
+                                })?;
+                            if self.peer_graph_map[index].get(frame.graph).copied().flatten()
+                                != Some(graph)
+                                || frame.ready[index]
+                                || frame.committed
+                            {
+                                return Err(invalid(
+                                    "hub-and-spoke rank readiness identity or state differs",
+                                ));
+                            }
+                            frame.ready[index] = true;
+                        } else {
+                            ready_frame(&mut self.pending, index, fence, graph)?;
+                        }
                         #[cfg(unix)]
                         {
                             self.last_activity = Instant::now();
@@ -1476,37 +1684,89 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         let fence = Fence(reader.number()? as u64);
                         let graph = reader.number()?;
                         let timing = wire::timing(&mut reader)?;
-                        let proposal_confidence = wire::proposal_confidence(
-                            &mut reader,
-                            self.local.manifest().request_capacity(),
-                            self.local.manifest().completion_token_capacity,
-                        )?;
-                        let speculative_survival = wire::speculative_survival(
-                            &mut reader,
-                            self.local.manifest().request_capacity(),
-                            self.local.manifest().completion_token_capacity,
-                        )?;
-                        let completion_bytes = self.local.manifest().completion_bytes();
-                        if reader.0.len() < completion_bytes {
-                            return Err(invalid("rank completion size differs from its ABI"));
-                        }
-                        let allow_audio_output_samples = self
-                            .local
-                            .manifest()
-                            .allows_audio_output_samples(graph);
-                        let records = super::transport::decode_records_with_options(
-                            reader.bytes(completion_bytes)?,
-                            fence,
-                            self.local.manifest().request_capacity(),
-                            self.local.manifest().completion_fields(),
-                            allow_audio_output_samples,
-                        )?;
-                        let output_digests = if self.hub_spoke {
-                            Vec::new()
+                        let (
+                            resolved_fence,
+                            resolved_graph,
+                            proposal_confidence,
+                            speculative_survival,
+                            records,
+                            output_digests,
+                        ) = if self.hub_spoke {
+                            if reader.number()? != 0 {
+                                return Err(invalid(
+                                    "hub-and-spoke peer cannot emit proposal confidence",
+                                ));
+                            }
+                            if reader.number()? != 0 {
+                                return Err(invalid(
+                                    "hub-and-spoke peer cannot emit speculative survival",
+                                ));
+                            }
+                            reader.end()?;
+                            let expected = self
+                                .pending
+                                .iter()
+                                .find(|frame| frame.completions[index + 1].is_none())
+                                .ok_or_else(|| invalid("unexpected rank completion"))?;
+                            if expected.coord_local
+                                || !expected.committed
+                                || expected.peer_fence != Some(fence)
+                                || self.peer_graph_map[index]
+                                    .get(expected.graph)
+                                    .copied()
+                                    .flatten()
+                                    != Some(graph)
+                            {
+                                return Err(invalid(
+                                    "hub-and-spoke rank completion order or identity differs",
+                                ));
+                            }
+                            (
+                                expected.fence,
+                                expected.graph,
+                                None,
+                                None,
+                                super::transport::CompletionRecords::from(Vec::new()),
+                                Vec::new(),
+                            )
                         } else {
-                            wire::output_digests(&mut reader, self.local.manifest(), graph)?
+                            let proposal_confidence = wire::proposal_confidence(
+                                &mut reader,
+                                self.local.manifest().request_capacity(),
+                                self.local.manifest().completion_token_capacity,
+                            )?;
+                            let speculative_survival = wire::speculative_survival(
+                                &mut reader,
+                                self.local.manifest().request_capacity(),
+                                self.local.manifest().completion_token_capacity,
+                            )?;
+                            let completion_bytes = self.local.manifest().completion_bytes();
+                            if reader.0.len() < completion_bytes {
+                                return Err(invalid("rank completion size differs from its ABI"));
+                            }
+                            let allow_audio_output_samples = self
+                                .local
+                                .manifest()
+                                .allows_audio_output_samples(graph);
+                            let records = super::transport::decode_records_with_options(
+                                reader.bytes(completion_bytes)?,
+                                fence,
+                                self.local.manifest().request_capacity(),
+                                self.local.manifest().completion_fields(),
+                                allow_audio_output_samples,
+                            )?;
+                            let output_digests =
+                                wire::output_digests(&mut reader, self.local.manifest(), graph)?;
+                            reader.end()?;
+                            (
+                                fence,
+                                graph,
+                                proposal_confidence,
+                                speculative_survival,
+                                records,
+                                output_digests,
+                            )
                         };
-                        reader.end()?;
                         let completion = FrameCompletion {
                             logprobs: None,
                             prompt_logprobs: None,
@@ -1514,14 +1774,16 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                             speculative_survival,
                             outputs: Vec::new(),
                             video_outputs: Vec::new(),
-                            fence,
-                            graph_index: graph,
+                            fence: resolved_fence,
+                            graph_index: resolved_graph,
                             timing,
                             records,
                         };
                         protocol::record_peer_completion(&mut self.pending, index, completion)?;
-                        if let Some(frame) =
-                            self.pending.iter_mut().find(|frame| frame.fence == fence)
+                        if let Some(frame) = self
+                            .pending
+                            .iter_mut()
+                            .find(|frame| frame.fence == resolved_fence)
                         {
                             frame.peer_output_digests[index] = output_digests;
                         }
@@ -1661,10 +1923,35 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             {
                 return Err(invalid("rank-zero reservation changed before commit"));
             }
-            let payload = identity(frame.fence, frame.graph);
+            let peer_maps = &self.peer_graph_map;
+            let mut peer_idx = 0usize;
+            let hub_spoke = self.hub_spoke;
+            let commit_fence = if hub_spoke {
+                frame.peer_fence.ok_or_else(|| {
+                    invalid("missing peer fence for hub-and-spoke remote frame")
+                })?
+            } else {
+                frame.fence
+            };
             protocol::commit_and_launch(
                 &mut self.peers,
-                |peer| peer.channel.send(COMMIT, &payload),
+                |peer| {
+                    let target_graph = if hub_spoke {
+                        let pg = peer_maps[peer_idx]
+                            .get(frame.graph)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(|| {
+                                invalid("missing peer graph mapping for hub-and-spoke commit")
+                            })?;
+                        peer_idx += 1;
+                        pg
+                    } else {
+                        frame.graph
+                    };
+                    let payload = identity(commit_fence, target_graph);
+                    peer.channel.send(COMMIT, &payload)
+                },
                 || {
                     if self.local.submit_step_with_sideband(
                         frame.graph,
@@ -1716,23 +2003,29 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             );
         }
         let mut root = frame.completions[0].take().unwrap();
-        let descriptor = &self.local.manifest().graphs[root.graph_index];
-        let root_digests = protocol::root_output_digests(&root, self.local.manifest())?;
-        let peer_digests = frame.peer_output_digests;
-        for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
-            let completion = completion.unwrap();
-            if !self.hub_spoke {
-                let agreement = if uses_speculative_agreement(descriptor) {
-                    agree_speculative
-                } else {
-                    agree
-                };
-                agreement(&root, &completion)
-                    .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-                protocol::agree_output_digests(&root_digests, &peer_digests[index])
-                    .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+        if !frame.coord_local {
+            let descriptor = &self.local.manifest().graphs[root.graph_index];
+            let root_digests = if !self.hub_spoke {
+                protocol::root_output_digests(&root, self.local.manifest())?
+            } else {
+                Vec::new()
+            };
+            let peer_digests = frame.peer_output_digests;
+            for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
+                let completion = completion.unwrap();
+                if !self.hub_spoke {
+                    let agreement = if uses_speculative_agreement(descriptor) {
+                        agree_speculative
+                    } else {
+                        agree
+                    };
+                    agreement(&root, &completion)
+                        .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+                    protocol::agree_output_digests(&root_digests, &peer_digests[index])
+                        .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+                }
+                root.timing.merge_rank(index + 1, completion.timing)?;
             }
-            root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
         root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -2754,6 +3047,7 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
     grammar_scratch: &mut PeerGrammarScratch,
     watchdog_state: &Arc<WatchdogState>,
     timeout: Duration,
+    hub_spoke: bool,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let mut channel_closed = false;
@@ -2811,8 +3105,12 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
             leases.release_through(completed.fence);
             started.pop_front();
             if !channel_closed {
-                wire::completion_into(&completed, completion_buf);
-                wire::append_output_digests(completion_buf, &completed.outputs);
+                if hub_spoke {
+                    wire::completion_hub_spoke_into(&completed, completion_buf);
+                } else {
+                    wire::completion_into(&completed, completion_buf);
+                    wire::append_output_digests(completion_buf, &completed.outputs);
+                }
                 let _ = channel.send(COMPLETE, completion_buf);
             }
             watchdog_state.record_progress();
@@ -2911,6 +3209,7 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
                             &mut grammar_scratch,
                             watchdog_state,
                             timeout,
+                            hub_spoke,
                         );
                         return Err(finish_undrained_migration_exit(undrained_error, drain));
                     }
@@ -2951,6 +3250,7 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
                     &mut grammar_scratch,
                     watchdog_state,
                     timeout,
+                    hub_spoke,
                 );
                 return Err(finish_undrained_migration_exit(error, drain));
             }
@@ -3005,12 +3305,18 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
                         grammar_dma_rows,
                         owned,
                         sideband,
-                    ) = receive_prepare_with_grammar_and_sideband(
+                    ) = receive_prepare_with_mode(
                         channel,
                         executor.manifest(),
                         tag,
                         bytes,
+                        !hub_spoke,
                     )?;
+                    if hub_spoke && (!owned.is_empty() || !sideband.is_empty()) {
+                        return Err(invalid(
+                            "hub-and-spoke compute peer PREPARE must carry zero uploads and no sideband",
+                        ));
+                    }
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
@@ -3138,6 +3444,7 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
                             &mut grammar_scratch,
                             watchdog_state,
                             timeout,
+                            hub_spoke,
                         );
                         return Err(finish_undrained_migration_exit(error, drain));
                     }
@@ -3487,8 +3794,10 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
             }
             leases.release_through(completed.fence);
             started.pop_front();
-            wire::completion_into(&completed, &mut completion_buf);
-            if !hub_spoke {
+            if hub_spoke {
+                wire::completion_hub_spoke_into(&completed, &mut completion_buf);
+            } else {
+                wire::completion_into(&completed, &mut completion_buf);
                 wire::append_output_digests(&mut completion_buf, &completed.outputs);
             }
             channel.send(COMPLETE, &completion_buf)?;
@@ -3521,6 +3830,7 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
                         &mut grammar_scratch,
                         watchdog_state,
                         timeout,
+                        hub_spoke,
                     );
                     return Err(finish_undrained_migration_exit(error, drain));
                 }
@@ -3552,6 +3862,7 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
                     &mut grammar_scratch,
                     watchdog_state,
                     timeout,
+                    hub_spoke,
                 );
                 return Err(finish_undrained_migration_exit(error, drain));
             }
@@ -3580,6 +3891,7 @@ fn serve_rank_loop_mode<E: ParallelRankEngine>(
                     &mut grammar_scratch,
                     watchdog_state,
                     timeout,
+                    hub_spoke,
                 );
                 return Err(finish_undrained_migration_exit(error, drain));
             }
@@ -3728,6 +4040,7 @@ pub unsafe fn serve_rank_with_sleep(
             .or_else(|| manifest.offload.as_ref().and_then(|b| b.copy_gate())),
         manifest.peer_copy_graphs.clone(),
     );
+    let hub_spoke = manifest.is_hub_spoke();
     let executor = match unsafe { GraphExecutor::new_unstarted_peer(manifest) } {
         Ok(executor) => executor,
         Err(error) => {
@@ -3737,7 +4050,15 @@ pub unsafe fn serve_rank_with_sleep(
             };
         }
     };
-    serve_rank_with_mode(socket, rank, world, leases, executor, sleep_controller, false)
+    serve_rank_with_mode(
+        socket,
+        rank,
+        world,
+        leases,
+        executor,
+        sleep_controller,
+        hub_spoke,
+    )
 }
 
 #[cfg(test)]
@@ -3809,6 +4130,12 @@ fn serve_rank_with_mode<E: ParallelRankEngine>(
             }
             number(&mut hello, rank);
             number(&mut hello, world);
+            if hub_spoke {
+                number(&mut hello, executor.manifest().graphs.len());
+                for graph in &executor.manifest().graphs {
+                    wire::string(&mut hello, &graph.name);
+                }
+            }
             hello.extend(layout(executor.manifest()));
             channel.send(HELLO, &hello)?;
             if hub_spoke {

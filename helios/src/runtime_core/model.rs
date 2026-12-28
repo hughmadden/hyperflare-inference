@@ -3563,6 +3563,7 @@ impl NativeModel {
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
+                manifest.cluster = self.cluster.clone();
                 if let Some(contract) = &contract {
                     manifest.bind_video_outputs(contract)?;
                     manifest.bind_audio_outputs(contract);

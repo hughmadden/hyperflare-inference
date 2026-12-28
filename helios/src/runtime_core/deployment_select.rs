@@ -1123,7 +1123,12 @@ impl DeploymentCapabilities {
         preferred_tokens: Option<u64>,
     ) -> Result<RankMinimums> {
         let integrated = rank_class.is_unified();
-        let context_overhead = pre_context_overhead_bytes(self.architecture, rank.uses_tma);
+        let rank_arch = self
+            .rank_architectures
+            .get(rank.rank as usize)
+            .copied()
+            .unwrap_or(self.architecture);
+        let context_overhead = pre_context_overhead_bytes(rank_arch, rank.uses_tma);
         let fixed = if integrated {
             rank.fixed_device_bytes
                 .saturating_add(rank.fixed_mapped_host_bytes)
@@ -2862,7 +2867,7 @@ pub(super) fn select_deployment_with_decisions(
                     .devices
                     .iter()
                     .copied()
-                    .filter(|d| d.architecture == cand.architecture)
+                    .filter(|d| matches_cand_arch(cand, d.architecture))
                     .collect();
                 if compatible_devices.is_empty() {
                     selection.devices.as_slice()

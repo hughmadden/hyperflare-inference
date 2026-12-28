@@ -3715,6 +3715,7 @@ fn hub_spoke_scatter_gather_and_zero_byte_peer_no_deadlock() {
     }
 }
 
+
 #[test]
 fn hub_spoke_ops_rejected_on_v14_and_v15() {
     use super::abi::KIND_HUB_SPOKE_SCATTER;
@@ -3888,6 +3889,7 @@ fn hub_spoke_unequal_peer_layout_and_oob_sets_abort() {
     }
 }
 
+
 #[test]
 fn hub_spoke_two_slot_credit_holds_seq3_until_release() {
     use super::abi::{
@@ -3960,6 +3962,154 @@ fn hub_spoke_two_slot_credit_holds_seq3_until_release() {
             1024,
         );
         assert!(recv1_slot1.iter().all(|&b| b == 0x33));
+    }
+    for p in proxies {
+        p.stop();
+    }
+}
+
+#[test]
+fn hub_spoke_credits_flush_during_idle_across_seq1_to_seq6() {
+    use super::abi::{
+        CTRL16_HUB_RANK, CTRL16_PEER_NBYTES, CTRL16_PEER_OFFSET, CTRL16_PROXY_ABORT,
+        KIND_HUB_SPOKE_GATHER, KIND_HUB_SPOKE_SCATTER, ROCE_MAX_PEERS,
+    };
+
+    let world = 3usize;
+    let n_rail = 1usize;
+    let slot_bytes = 4096u64;
+    let (regions, proxies, layout) =
+        spawn_star_cluster(RoceSeqAbi::V16U64, world, n_rail, slot_bytes);
+
+    let wait_u64 = |rank: usize, byte_off: u64, expected: u64, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let atom = unsafe { &*(regions[rank].as_ptr().add(byte_off as usize) as *const AtomicU64) };
+        while atom.load(Ordering::Acquire) != expected {
+            for (r, p) in proxies.iter().enumerate() {
+                if p.failed() {
+                    panic!("rank {r} proxy failed during {label}: {}", p.error());
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label} on rank {rank} offset {byte_off} expected {expected}"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let write_local_credit = |rank: usize, credit: u64| unsafe {
+        let off = layout.ctrl_off as usize + CTRL15_CREDIT + rank * 8;
+        (&*(regions[rank].as_ptr().add(off) as *const AtomicU64)).store(credit, Ordering::Release);
+    };
+    let credit_off_for = |src_rank: usize| layout.ctrl_off + (CTRL15_CREDIT + src_rank * 8) as u64;
+
+    for round in 0..3u64 {
+        let scatter_seq = round * 2 + 1;
+        let gather_seq = round * 2 + 2;
+        let s_slot = (scatter_seq & 1) as usize;
+        let g_slot = (gather_seq & 1) as usize;
+        let s_fill = (0x10 + round as u8 * 0x11) & 0xff;
+        let g_fill = (0x80 + round as u8 * 0x11) & 0xff;
+
+        // Scatter: hub 0 -> peers 1 and 2.
+        unsafe {
+            let send0 = (regions[0].as_ptr() as *mut u8)
+                .add((layout.send_off + (s_slot as u64) * slot_bytes) as usize);
+            std::slice::from_raw_parts_mut(send0, 1024).fill(s_fill);
+            let ctrl0 = regions[0].as_ptr().add(layout.ctrl_off as usize);
+            (&*(ctrl0.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+            for peer in 1..world {
+                (&*(ctrl0.add(CTRL16_PEER_OFFSET + (s_slot * ROCE_MAX_PEERS + peer) * 8)
+                    as *const AtomicU64))
+                    .store(0, Ordering::Relaxed);
+                (&*(ctrl0.add(CTRL16_PEER_NBYTES + (s_slot * ROCE_MAX_PEERS + peer) * 4)
+                    as *const AtomicU32))
+                    .store(1024, Ordering::Relaxed);
+            }
+            (&*(ctrl0.add(CTRL15_SLOT_KIND + s_slot * 4) as *const AtomicU32))
+                .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+            (&*(ctrl0.add(CTRL15_SEQ) as *const AtomicU64)).store(scatter_seq, Ordering::Release);
+            for peer in 1..world {
+                let ctrl = regions[peer].as_ptr().add(layout.ctrl_off as usize);
+                (&*(ctrl.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+                (&*(ctrl.add(CTRL15_SLOT_KIND + s_slot * 4) as *const AtomicU32))
+                    .store(KIND_HUB_SPOKE_SCATTER, Ordering::Relaxed);
+                (&*(ctrl.add(CTRL15_SEQ) as *const AtomicU64))
+                    .store(scatter_seq, Ordering::Release);
+            }
+        }
+        let hub_flag_off = layout.flag_off + (s_slot as u64) * (n_rail as u64) * ROCE_FLAG_STRIDE;
+        for peer in 1..world {
+            wait_u64(peer, hub_flag_off, scatter_seq, "scatter flag");
+            let recv = unsafe {
+                std::slice::from_raw_parts(
+                    regions[peer]
+                        .as_ptr()
+                        .add((layout.recv_off + (s_slot as u64) * slot_bytes) as usize),
+                    1024,
+                )
+            };
+            assert!(recv.iter().all(|&b| b == s_fill));
+            // Write peer local credit while proxy is idle (before gather doorbell).
+            write_local_credit(peer, scatter_seq);
+            wait_u64(0, credit_off_for(peer), scatter_seq, "idle peer scatter credit");
+        }
+
+        // Gather: peers 1 and 2 -> hub 0.
+        unsafe {
+            for peer in 1..world {
+                let send = (regions[peer].as_ptr() as *mut u8)
+                    .add((layout.send_off + (g_slot as u64) * slot_bytes) as usize);
+                std::slice::from_raw_parts_mut(send, 512).fill(g_fill.wrapping_add(peer as u8));
+                let ctrl = regions[peer].as_ptr().add(layout.ctrl_off as usize);
+                (&*(ctrl.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+                (&*(ctrl.add(CTRL16_PEER_OFFSET + (g_slot * ROCE_MAX_PEERS) * 8)
+                    as *const AtomicU64))
+                    .store(0, Ordering::Relaxed);
+                (&*(ctrl.add(CTRL16_PEER_NBYTES + (g_slot * ROCE_MAX_PEERS) * 4)
+                    as *const AtomicU32))
+                    .store(512, Ordering::Relaxed);
+                (&*(ctrl.add(CTRL15_SLOT_KIND + g_slot * 4) as *const AtomicU32))
+                    .store(KIND_HUB_SPOKE_GATHER, Ordering::Relaxed);
+                (&*(ctrl.add(CTRL15_SEQ) as *const AtomicU64)).store(gather_seq, Ordering::Release);
+            }
+            let ctrl0 = regions[0].as_ptr().add(layout.ctrl_off as usize);
+            (&*(ctrl0.add(CTRL16_HUB_RANK) as *const AtomicU32)).store(0, Ordering::Relaxed);
+            (&*(ctrl0.add(CTRL15_SLOT_KIND + g_slot * 4) as *const AtomicU32))
+                .store(KIND_HUB_SPOKE_GATHER, Ordering::Relaxed);
+            (&*(ctrl0.add(CTRL15_SEQ) as *const AtomicU64)).store(gather_seq, Ordering::Release);
+        }
+        for peer in 1..world {
+            let p_flag = layout.flag_off
+                + ((peer as u64) * (ROCE_SLOTS as u64) + g_slot as u64)
+                    * (n_rail as u64)
+                    * ROCE_FLAG_STRIDE;
+            wait_u64(0, p_flag, gather_seq, "gather flag");
+            let recv0 = unsafe {
+                let off = layout.recv_off
+                    + ((peer as u64) * (ROCE_SLOTS as u64) + g_slot as u64) * slot_bytes;
+                std::slice::from_raw_parts(regions[0].as_ptr().add(off as usize), 512)
+            };
+            assert!(recv0.iter().all(|&b| b == g_fill.wrapping_add(peer as u8)));
+        }
+        // Flush hub local credit AND peer local credits while all proxies are idle (no new seq!).
+        write_local_credit(0, gather_seq);
+        for peer in 1..world {
+            wait_u64(peer, credit_off_for(0), gather_seq, "idle hub gather credit");
+            write_local_credit(peer, gather_seq);
+            wait_u64(0, credit_off_for(peer), gather_seq, "idle peer gather credit");
+        }
+    }
+
+    for (r, p) in proxies.iter().enumerate() {
+        assert!(!p.failed(), "rank {r} failed: {}", p.error());
+        let abort_word = unsafe {
+            (&*(regions[r]
+                .as_ptr()
+                .add(layout.ctrl_off as usize + CTRL16_PROXY_ABORT) as *const AtomicU64))
+                .load(Ordering::Acquire)
+        };
+        assert_eq!(abort_word, 0, "unexpected proxy abort on rank {r}");
     }
     for p in proxies {
         p.stop();

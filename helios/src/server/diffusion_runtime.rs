@@ -3653,6 +3653,8 @@ pub(crate) mod tests {
         ];
 
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             grammar_delivery: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,

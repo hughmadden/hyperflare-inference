@@ -3201,6 +3201,8 @@ mod tests {
             audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             grammar_delivery: None,
             engram: None,
             collectives: None,
@@ -4492,6 +4494,8 @@ mod lifecycle_tests {
             audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             grammar_delivery: None,
             engram: None,
             collectives: None,
@@ -5864,6 +5868,8 @@ mod omni_tests {
             audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             grammar_delivery: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,
@@ -6245,6 +6251,8 @@ mod omni_tests {
 
         let rgb_bytes = 512 * 512 * 3;
         let manifest = ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             grammar_delivery: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,

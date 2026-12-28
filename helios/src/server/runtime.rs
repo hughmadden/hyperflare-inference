@@ -14573,6 +14573,8 @@ mod tests {
         use crate::execution::{ExecutionManifest, RankPeers};
 
         let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
+            #[cfg(feature = "runtime-core")]
+            cluster: None,
             engram,
             grammar_delivery: None,
             collectives: None,

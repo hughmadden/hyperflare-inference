@@ -4179,6 +4179,8 @@ stamp:
             let completion_fields = crate::execution::DEFAULT_COMPLETION_TOKEN_CAPACITY
                 + crate::execution::COMPLETION_METADATA_FIELDS;
             let manifest = ExecutionManifest {
+                #[cfg(feature = "runtime-core")]
+                cluster: None,
                 abi_version: crate::execution::ABI_VERSION,
                 context: context as usize,
                 device,

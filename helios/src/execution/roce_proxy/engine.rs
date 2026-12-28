@@ -1454,7 +1454,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             if !self.star_linked(p) {
                 continue;
             }
-            self.post_credits_to_peer(p, local_credit)?;
+            if let Err(()) = self.post_credits_to_peer(p, local_credit) {
+                self.signal_proxy_abort(1);
+                return Err(());
+            }
         }
         self.last_sent_credit = local_credit;
         Ok(())
@@ -2449,15 +2452,31 @@ impl<B: VerbsBackend> ProxyCore<B> {
         // 64-bit stream writes.
         // Ring transports keep polling because their idle loop forwards neighbors' mailbox
         // traffic, which never touches the doorbell; hairpin-paced transports keep polling because
-        // their pacing has not been measured with parking. `ring` and `hairpin_pacing` are fixed
-        // before `start`: `enable_ring_mode` and `set_hairpin_peers` reject a started proxy.
-        let wfe_slice = idle_park_slice(self.ring.is_none(), self.hairpin_pacing);
+        // their pacing has not been measured with parking; star hub-spoke transports keep polling
+        // because local GPU credit writes update CTRL15_CREDIT without touching the doorbell.
+        // `ring`, `star_hub`, and `hairpin_pacing` are fixed before `start`.
+        let wfe_slice = idle_park_slice(
+            self.ring.is_none() && self.star_hub.is_none(),
+            self.hairpin_pacing,
+        );
         #[cfg(not(test))]
         let park_limit = ROCE_WFE_IDLE_PARKS;
         #[cfg(test)]
         let park_limit = self.idle_probe.as_ref().map_or(ROCE_WFE_IDLE_PARKS, |p| p.park_limit);
         let mut idle = 0u64;
         while self.status.running.load(Ordering::Relaxed) {
+            if self.forward_local_hub_spoke_credit().is_err() {
+                let msg = self.status.error_string();
+                if msg.is_empty() {
+                    self.status
+                        .set_error("hub-spoke credit forwarding failed".into());
+                } else {
+                    eprintln!("RoCE proxy hub-spoke credit forwarding failed: {msg}");
+                }
+                self.signal_proxy_abort(1);
+                self.status.failed.store(true, Ordering::Release);
+                return;
+            }
             let seq = self.load_ctrl_seq();
             if seq > max_seq {
                 self.status.set_error(format!(
@@ -2467,10 +2486,6 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 return;
             }
             if seq == self.last_seq {
-                if self.forward_local_hub_spoke_credit().is_err() {
-                    self.status.failed.store(true, Ordering::Release);
-                    return;
-                }
                 idle += 1;
                 // Park until the long-idle nap; from then on poll and drain like the polling loop.
                 let parking = wfe_slice != 0 && idle <= park_limit;

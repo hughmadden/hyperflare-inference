@@ -169,6 +169,110 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         core_storage.transports.append(runtime)
     return runtime
 
+
+def create_hub_spoke_roce_runtime(
+    group,
+    device,
+    *,
+    max_tokens,
+    hidden_size,
+    core_storage=None,
+    hub_rank=0,
+    dtype=None,
+    slot_bytes=None,
+    region_name="roce",
+    **extra_kwargs,
+):
+    """Allocate a star-topology ABI-16 RoCE hub-and-spoke runtime for asymmetric ranks.
+
+    Mirrors ``create_roce_runtime(..., star=True)`` using ``RoceHubSpokeRuntime``
+    (imported lazily so symmetric TP imports and tests do not require it). Configures
+    this host's ``[roce] devices`` selection and ``traffic_class``, registers the
+    pinned collective region in ``core_storage`` when provided, and appends the
+    runtime to ``core_storage.transports`` for export.
+    """
+    import inspect
+
+    import flare_heliopause
+    import torch
+    from ignition.cli import environment
+    from ignition.components.roce.roce_hub_spoke import RoceHubSpokeRuntime
+
+    if any(type(value) is not int or value <= 0 for value in (max_tokens, hidden_size)):
+        raise ValueError("hub-and-spoke RoCE capacities must be positive integers")
+    if type(hub_rank) is not int or hub_rank < 0:
+        raise ValueError("hub_rank must be a nonnegative integer")
+    elem_bytes = 2 if dtype is None else torch.empty((), dtype=dtype).element_size()
+    nbytes = max_tokens * hidden_size * elem_bytes if slot_bytes is None else slot_bytes
+    if type(nbytes) is not int or nbytes <= 0 or nbytes % 16:
+        raise ValueError("hub-and-spoke RoCE slot capacity must be a positive multiple of 16 bytes")
+
+    region = None if core_storage is None else (
+        lambda size: core_storage.host_allocate(region_name, (size,), torch.uint8).host_view)
+    selected = environment.roce_devices()
+    traffic_class = environment.roce_traffic_class()
+    roce_devices = getattr(flare_heliopause, "roce_devices", None)
+    parameters = inspect.signature(RoceHubSpokeRuntime.__init__).parameters
+    accepts_var_kwargs = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+    )
+    gid_kwargs: dict[str, object]
+    if roce_devices is None:
+        if selected:
+            raise RuntimeError(
+                "[roce] devices requires a flare_heliopause build whose roce_devices selects devices"
+            )
+        gid_kwargs = {"gid_index": flare_heliopause.roce_gid_index()}
+    else:
+        devices = roce_devices(list(selected)) if selected else roce_devices()
+        if "gid_indices" in parameters or accepts_var_kwargs:
+            gid_kwargs = {
+                "hca_names": [name for name, _ in devices],
+                "gid_indices": [gid for _, gid in devices],
+            }
+        else:
+            distinct = sorted({gid for _, gid in devices})
+            if len(distinct) > 1:
+                raise RuntimeError(
+                    f"host RoCE devices use distinct GID indices {distinct} ({devices}); "
+                    "RoceHubSpokeRuntime must support per-HCA gid_indices"
+                )
+            gid_kwargs = {"gid_index": distinct[0] if distinct else flare_heliopause.roce_gid_index()}
+            if selected:
+                if "hca_names" not in parameters:
+                    raise RuntimeError(
+                        "[roce] devices requires a RoceHubSpokeRuntime that accepts hca_names"
+                    )
+                gid_kwargs["hca_names"] = [name for name, _ in devices]
+
+    kwargs: dict[str, object] = {
+        "exchange_group": group,
+        "device": device,
+        "region_allocator": region,
+        "traffic_class": traffic_class,
+        **gid_kwargs,
+        **extra_kwargs,
+    }
+    if "star" in parameters or accepts_var_kwargs:
+        kwargs["star"] = True
+    if "hub_rank" in parameters or accepts_var_kwargs:
+        kwargs["hub_rank"] = hub_rank
+    if "slot_bytes" in parameters:
+        kwargs["slot_bytes"] = nbytes
+    if "max_size" in parameters or (accepts_var_kwargs and "slot_bytes" not in kwargs):
+        kwargs.setdefault("max_size", nbytes)
+    if "max_tokens" in parameters:
+        kwargs["max_tokens"] = max_tokens
+    if "hidden_size" in parameters:
+        kwargs["hidden_size"] = hidden_size
+    if dtype is not None and ("dtype" in parameters or accepts_var_kwargs):
+        kwargs["dtype"] = dtype
+
+    runtime = RoceHubSpokeRuntime(**kwargs)
+    if core_storage is not None:
+        core_storage.transports.append(runtime)
+    return runtime
+
 # RoCEnante kernels poll a peer's flag about once per microsecond and give up after this many
 # polls, so a dead peer surfaces as an error instead of a hung kernel. b12x's default of 20
 # million polls, about 20 s, suits serving. Compiled warmup's first pass builds and benchmarks each

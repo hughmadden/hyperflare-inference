@@ -193,7 +193,10 @@ pub(super) fn manifest() -> ExecutionManifest {
             },
         ],
     };
-    ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
+    ExecutionManifest {
+        #[cfg(feature = "runtime-core")]
+        cluster: None,
+        completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
         grammar_delivery: None,
         collectives: None,
