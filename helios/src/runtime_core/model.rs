@@ -3448,7 +3448,7 @@ impl NativeModel {
         let contract: crate::model::PreparedContract =
             serde_json::from_value(self.server_config["model_contract"].clone())
                 .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
-        let manifest = self.ranks[0].execution_manifest()?;
+        let manifest = self.ranks[0].execution_manifest_with_cluster(self.cluster.clone())?;
         let staging = crate::offload::input_staging_bytes(&contract, |name| {
             manifest
                 .buffers
@@ -3571,8 +3571,7 @@ impl NativeModel {
             .iter()
             .enumerate()
             .map(|(index, rank)| {
-                let mut manifest = rank.execution_manifest()?;
-                manifest.cluster = self.cluster.clone();
+                let mut manifest = rank.execution_manifest_with_cluster(self.cluster.clone())?;
                 if let Some(contract) = &contract {
                     manifest.bind_video_outputs(contract)?;
                     manifest.bind_audio_outputs(contract);

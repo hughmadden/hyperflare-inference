@@ -1027,6 +1027,38 @@ fn prompt_catalog_storage_and_bindings_are_validated_together() {
     assert!(ordinary.validate().is_err());
 }
 
+#[cfg(feature = "runtime-core")]
+#[test]
+fn hub_spoke_compute_peer_allows_scored_prefill_without_prompt_outputs() {
+    let mut value = with_logprobs(MAX_TOP_LOGPROBS);
+    value.buffers.push(BufferDescriptor {
+        name: "prompt_target_tokens".into(),
+        address: 0x300000,
+        nbytes: 8,
+        dtype: Dtype::Int64,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    value.graphs[0].kind = GraphKind::ScoredPrefill;
+    value.graphs[0].batch_capacity = 1;
+    value.graphs[0].token_capacity = 512;
+
+    // Coordinator (rank 0) still fails without prompt_logprobs and input binding.
+    value.cluster = Some(crate::runtime_core::ClusterRank {
+        world: 3,
+        rank: 0,
+        export_id: "test-export".into(),
+        topology: crate::runtime_core::wire::ClusterTopology::TopologyHubSpoke,
+    });
+    assert!(value.prompt_logprob_capacity().is_err());
+    assert!(value.validate().is_err());
+
+    // Compute peer (rank 1) skips coordinator-only prompt_logprobs storage & binding checks.
+    value.cluster.as_mut().unwrap().rank = 1;
+    assert_eq!(value.prompt_logprob_capacity().unwrap(), 0);
+    value.validate().unwrap();
+}
+
 #[test]
 fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     let mut vector = TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() };

@@ -547,6 +547,25 @@ mod tests {
     }
 
     #[test]
+    fn mtp_adaptive_verification_alpha_configuration_is_validated() {
+        assert_eq!(
+            Configuration::parse("")
+                .unwrap()
+                .server
+                .mtp_adaptive_verification_alpha,
+            None
+        );
+        for valid in ["0.5", "1.0", "'0.75'", "'1:0.5,8:1.0'"] {
+            let text = format!("[server]\nmtp_adaptive_verification_alpha={valid}");
+            assert!(Configuration::parse(&text).is_ok(), "expected valid: {valid}");
+        }
+        for invalid in ["0.0", "-0.5", "nan", "inf", "'0:0.5'", "'8:0.5,4:1.0'", "'bad'", "true"] {
+            let text = format!("[server]\nmtp_adaptive_verification_alpha={invalid}");
+            assert!(Configuration::parse(&text).is_err(), "expected invalid: {invalid}");
+        }
+    }
+
+    #[test]
     fn advertisement_is_on_unless_the_configuration_or_the_flag_disables_it() {
         let args = ["flare", "run", "model.safetensors"];
         let flag = ["flare", "run", "model.safetensors", "--no-advertise"];

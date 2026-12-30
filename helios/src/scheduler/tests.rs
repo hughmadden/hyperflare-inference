@@ -2462,6 +2462,35 @@ fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
     }
 }
 #[test]
+fn fixed_width_keeps_full_rectangular_width_on_gpu_prefix_allocation_cores() {
+    let (mut s, h) = speculative_scheduler(65, 32);
+    let mut graphs = duration_graphs(1);
+    graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 8);
+    for graph in &mut graphs {
+        if graph.kind == GraphKind::Speculative {
+            graph.confidence_width = graph.draft_tokens;
+            s.capabilities.speculative_allocations.push((
+                graph.batch_capacity,
+                graph.draft_tokens,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+                crate::execution::PrefixAllocation::Gpu,
+            ));
+        }
+    }
+    s.costs = measured_costs(&graphs);
+    s.speculative_fixed_width = Some(8);
+    // Even with a cold/pessimistic acceptance prior, a rectangular B=1, W=8, P=8
+    // shape must stay on the fixed-width path and offer all 8 tokens.
+    s.request_mut(h).unwrap().acceptance = Default::default();
+    let step = s.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Speculative);
+    assert_eq!(step.batch_capacity, 1);
+    assert_eq!(step.token_capacity, 8);
+    assert_eq!(step.packed_token_capacity, 8);
+    assert_eq!(step.lanes[0].tokens, 8);
+}
+#[test]
 fn async_grammar_unlocks_full_speculative_width_and_two_frame_pipelining() {
     let mut s = scheduler(2, 64, 4);
     s.enable_speculation(&[1, 2, 4, 8]).unwrap();

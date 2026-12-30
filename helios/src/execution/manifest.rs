@@ -1220,6 +1220,9 @@ impl ExecutionManifest {
     }
 
     pub fn prompt_logprob_capacity(&self) -> Result<usize> {
+        if self.is_hub_spoke_compute_peer() {
+            return Ok(0);
+        }
         let targets = self.buffers.iter().find(|b| b.name == "prompt_target_tokens");
         let output = self.buffers.iter().find(|b| b.name == "prompt_logprobs");
         let scored = || self.graphs.iter().filter(|g| g.kind == GraphKind::ScoredPrefill);
@@ -1738,7 +1741,9 @@ impl ExecutionManifest {
                     }
                 }
             }
-            if bound.contains("prompt_target_tokens") != (graph.kind == GraphKind::ScoredPrefill) {
+            if !self.is_hub_spoke_compute_peer()
+                && bound.contains("prompt_target_tokens") != (graph.kind == GraphKind::ScoredPrefill)
+            {
                 return Err("only scored prefill graphs bind prompt targets".into());
             }
             if logprobs && graph.kind.samples() {

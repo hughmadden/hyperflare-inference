@@ -1925,6 +1925,9 @@ fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json:
     if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(alpha) = &settings.mtp_adaptive_verification_alpha {
+        config["mtp_adaptive_verification_alpha"] = alpha.to_json_value();
+    }
     if let Some(idle) = settings.sleep_on_idle {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
         config["sleep_on_idle_level"] = settings.sleep_on_idle_level.to_string().into();

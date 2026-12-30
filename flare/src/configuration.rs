@@ -32,6 +32,36 @@ pub struct Configuration {
     pub updates: Updates,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum AdaptiveVerificationAlpha {
+    Scalar(f64),
+    Schedule(String),
+}
+
+impl AdaptiveVerificationAlpha {
+    pub fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Scalar(value) => serde_json::Value::from(*value),
+            Self::Schedule(spec) => serde_json::Value::from(spec.as_str()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Failure> {
+        match self {
+            Self::Scalar(value) if value.is_finite() && *value > 0.0 => Ok(()),
+            Self::Scalar(_) => {
+                Err("server.mtp_adaptive_verification_alpha must be finite and greater than zero".into())
+            }
+            Self::Schedule(spec) => {
+                flare_helios::scheduler::PolicyConfig::parse_adaptive_verification_alpha(spec)
+                    .map(|_| ())
+                    .map_err(|error| format!("server.mtp_adaptive_verification_alpha: {error}").into())
+            }
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Server {
@@ -52,6 +82,7 @@ pub struct Server {
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub thinking_loop_guard: Option<String>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub mtp_adaptive_verification_alpha: Option<AdaptiveVerificationAlpha>,
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
@@ -173,6 +204,9 @@ impl Configuration {
             .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
         {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
+        }
+        if let Some(alpha) = &configuration.server.mtp_adaptive_verification_alpha {
+            alpha.validate()?;
         }
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;

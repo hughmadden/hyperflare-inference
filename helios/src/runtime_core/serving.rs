@@ -58,6 +58,13 @@ fn build_tuning_graph_descriptors(
 
 impl NativeResources {
     pub fn execution_manifest(&self) -> Result<ExecutionManifest> {
+        self.execution_manifest_with_cluster(None)
+    }
+
+    pub(crate) fn execution_manifest_with_cluster(
+        &self,
+        cluster: Option<super::ClusterRank>,
+    ) -> Result<ExecutionManifest> {
         let execution = self
             .execution
             .as_ref()
@@ -266,7 +273,7 @@ impl NativeResources {
         });
         let manifest = ExecutionManifest {
             #[cfg(feature = "runtime-core")]
-            cluster: None,
+            cluster,
             tuning_graphs,
             persistent_workers,
             collectives: None,

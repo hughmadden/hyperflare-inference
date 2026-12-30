@@ -40,6 +40,7 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub mtp_adaptive_verification_alpha: Option<crate::configuration::AdaptiveVerificationAlpha>,
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
     pub wake_on_request: bool,
@@ -101,6 +102,26 @@ mod tests {
             let configuration = Configuration::parse(&text).unwrap();
             let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
             assert_eq!(settings.scheduler_checkpoint_extra_work_fraction, fraction);
+        }
+    }
+
+    #[test]
+    fn mtp_adaptive_verification_alpha_reaches_application_settings() {
+        use crate::configuration::AdaptiveVerificationAlpha;
+        for (text, expected) in [
+            ("", None),
+            (
+                "[server]\nmtp_adaptive_verification_alpha = 0.8",
+                Some(AdaptiveVerificationAlpha::Scalar(0.8)),
+            ),
+            (
+                "[server]\nmtp_adaptive_verification_alpha = '1:0.5,8:0.8'",
+                Some(AdaptiveVerificationAlpha::Schedule("1:0.5,8:0.8".into())),
+            ),
+        ] {
+            let configuration = Configuration::parse(text).unwrap();
+            let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.mtp_adaptive_verification_alpha, expected);
         }
     }
 
@@ -355,6 +376,7 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            mtp_adaptive_verification_alpha: configuration.server.mtp_adaptive_verification_alpha,
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,

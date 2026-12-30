@@ -713,6 +713,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(alpha) = &configuration.server.mtp_adaptive_verification_alpha {
+        config["mtp_adaptive_verification_alpha"] = alpha.to_json_value();
+    }
     if let Some(idle) = args.server.sleep_on_idle.filter(|d| !d.is_zero()) {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
         if args.server.sleep_on_idle_from_config {

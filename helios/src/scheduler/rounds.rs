@@ -1218,7 +1218,8 @@ impl RequestScheduler {
             let alpha_bits = alpha.to_bits();
             let cache_key = (alpha_bits, shape.drafts, shape.width);
             if self.speculative_fixed_width.is_some()
-                && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
+                && (!self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens)
+                    || shape.tokens >= shape.batch.saturating_mul(shape.width)) {
                 let prefix_idx = if let Some(pos) = scratch.fixed_prefixes[..scratch.fixed_prefixes_len]
                     .iter()
                     .position(|(k, _)| *k == cache_key)
